@@ -146,7 +146,7 @@ namespace Entitas.Serialization.Tests
             var serializer = new JsonEntitySerializer { WriteBackPersistentIdOnSave = true, AdapterProvider = provider };
 
             using var ms = new MemoryStream();
-            SerializationRunner.SaveWithSystems(serializer, new[] { (IContext)src }, systems: null, output: ms);
+            SerializationRunner.SaveWithSystems(serializer, new[] { (IContext)src }, systems: null, output: ms, dumpJson:true);
 
             // 校验 JSON: 包含 class=Enemy 且组件自定义 data.prefab
             ms.Position = 0;
