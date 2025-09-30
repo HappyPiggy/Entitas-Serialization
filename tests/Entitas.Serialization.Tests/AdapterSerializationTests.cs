@@ -137,7 +137,12 @@ namespace Entitas.Serialization.Tests
             });
             r.AddComponent(viewIdx, new ViewPrefabComponent { Id = "Prefab_X" });
 
-            var provider = new ClassKeyAdapterProvider().Register("Enemy", new EnemyAdapter());
+            // 在同一个 provider 中注册多个 adapter（按不同 classKey 路由）
+            var provider = new ClassKeyAdapterProvider()
+                .Register("Enemy", new EnemyAdapter())
+                .Register("NPC", new NpcAdapter())
+                .Register("Player", new PlayerAdapter());
+
             var serializer = new JsonEntitySerializer { WriteBackPersistentIdOnSave = true, AdapterProvider = provider };
 
             using var ms = new MemoryStream();
@@ -183,8 +188,8 @@ namespace Entitas.Serialization.Tests
             withRef.HasComponent(viewIdx).Should().BeTrue();
             withRef.HasComponent(linkedIdx).Should().BeTrue();
             ((ViewPrefabComponent)withRef.GetComponent(viewIdx)).Id.Should().Be("Prefab_X");
-        }
     }
+}
 
     // 适配器与 Provider（按 ClassKey 选择）
     sealed class EnemyAdapter : IEntitySerializationAdapter
@@ -296,4 +301,32 @@ namespace Entitas.Serialization.Tests
             return _map.TryGetValue(key, out adapter);
         }
     }
+
+    // 另一个适配器：NPC（这里示例不接管写入/读取，仅在 After 阶段做收尾）
+    sealed class NpcAdapter : IEntitySerializationAdapter
+    {
+        public bool TrySerialize(Entitas.Entity e, SerializationContext sctx, Utf8JsonWriter writer)
+            => false; // 回退默认反射
+
+        public bool TryDeserialize(Entitas.Entity e, DeserializationContext dctx, JsonElement entityJson)
+            => false; // 回退默认反射
+
+        public void AfterDeserialized(Entitas.Entity e, DeserializationContext dctx)
+        {
+            // 示例：NPC 也打上 LinkedTag（若存在该组件）
+            var idx = Array.IndexOf(e.ContextInfo.ComponentTypes, typeof(LinkedTagComponent));
+            if (idx >= 0 && !e.HasComponent(idx))
+                e.AddComponent(idx, new LinkedTagComponent());
+        }
+    }
+
+    // 另一个适配器：Player（此处完全不做事，仅作为演示可注册更多 provider）
+    sealed class PlayerAdapter : IEntitySerializationAdapter
+    {
+        public bool TrySerialize(Entitas.Entity e, SerializationContext sctx, Utf8JsonWriter writer) => false;
+        public bool TryDeserialize(Entitas.Entity e, DeserializationContext dctx, JsonElement entityJson) => false;
+        public void AfterDeserialized(Entitas.Entity e, DeserializationContext dctx) { }
+    }
+
+    // 注：若需要模块化拆分，也可在外层组合多个 provider；此处演示为“单 provider，多 adapter”。
 }
