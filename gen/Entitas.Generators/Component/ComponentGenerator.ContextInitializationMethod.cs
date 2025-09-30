@@ -33,6 +33,9 @@ namespace Entitas.Generators
                             {
                     {{ComponentTypes(method.Components)}}
                             };
+
+                            // Register generated serialization fast-paths for components
+                    {{ComponentSerializationRegistryAssignments(method, method.Components)}}
                         }
                     }
 
@@ -55,6 +58,28 @@ namespace Entitas.Generators
             static string ComponentTypes(ImmutableArray<ComponentDeclaration> components)
             {
                 return string.Join(",\n", components.Select(static component => $"            typeof(global::{component.FullName})"));
+            }
+
+            static string ComponentSerializationRegistryAssignments(ContextInitializationMethodDeclaration method, ImmutableArray<ComponentDeclaration> components)
+            {
+                if (components.Length == 0)
+                    return string.Empty;
+
+                var lines = components.Select(component =>
+                {
+                    return
+                        "        global::Entitas.Serialization.GeneratedSerializationRegistry.Register(\n" +
+                        $"            typeof(global::{component.FullName}),\n" +
+                        "            (global::Entitas.IComponent comp, global::Entitas.Serialization.SerializationContext sctx, global::System.Text.Json.Utf8JsonWriter writer) => global::Entitas.Serialization.JsonEntitySerializer.WriteComponentDataPublic(comp, sctx, writer),\n" +
+                        "            (global::Entitas.Entity entity, int index, global::System.Text.Json.JsonElement data, global::Entitas.Serialization.DeserializationContext dctx) =>\n" +
+                        "            {\n" +
+                        $"                var c = entity.CreateComponent(index, typeof(global::{component.FullName}));\n" +
+                        "                global::Entitas.Serialization.JsonEntitySerializer.PopulateComponentDataPublic(data, c, dctx);\n" +
+                        "                entity.AddComponent(index, c);\n" +
+                        "            });\n";
+                });
+
+                return string.Join("", lines);
             }
         }
     }

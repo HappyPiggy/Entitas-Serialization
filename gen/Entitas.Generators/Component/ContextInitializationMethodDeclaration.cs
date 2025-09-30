@@ -29,7 +29,7 @@ namespace Entitas.Generators
             Name = symbol.Name;
 
             ContextNamespace = !contextSymbol.ContainingNamespace.IsGlobalNamespace
-                ? symbol.ContainingNamespace.ToDisplayString()
+                ? contextSymbol.ContainingNamespace.ToDisplayString()
                 : null;
             ContextFullName = contextSymbol.ToDisplayString();
             ContextName = contextSymbol.Name;

@@ -109,6 +109,12 @@ namespace Entitas.Serialization
                         // 全局跳过带有 DontSerializeComponent 的组件类型
                         if (Attribute.IsDefined(comp.GetType(), typeof(DontSerializeComponentAttribute)))
                             continue;
+
+                        // 快路径：若已为该类型注册了强类型 Writer，则优先使用
+                        if (GeneratedSerializationRegistry.TryWriteComponent(comp, sctx, writer))
+                            continue;
+
+                        // 兜底：反射写入
                         writer.WriteStartObject();
                         writer.WriteString("type", comp.GetType().FullName);
                         writer.WritePropertyName("data");
@@ -216,8 +222,15 @@ namespace Entitas.Serialization
                             if (Attribute.IsDefined(compType, typeof(DontSerializeComponentAttribute)))
                                 continue;
 
+                            var dataElem = cElem.GetProperty("data");
+
+                            // 快路径：若已为该类型注册了强类型 Reader，则优先使用
+                            if (GeneratedSerializationRegistry.TryReadComponent(entity, index, compType, dataElem, dctx))
+                                continue;
+
+                            // 兜底：反射回填
                             var comp = entity.CreateComponent(index, compType);
-                            PopulateComponentData(cElem.GetProperty("data"), comp, dctx);
+                            PopulateComponentData(dataElem, comp, dctx);
                             entity.AddComponent(index, comp);
                         }
                     }
@@ -288,6 +301,18 @@ namespace Entitas.Serialization
                 var data = cElem.GetProperty("data");
                 PopulateComponentReflective(entity, dctx, typeName, data);
             }
+        }
+
+        // 供源码生成器写读器调用的桥接方法：仅写入 / 回填 data 内容。
+        // 注意：保持与默认反射路径一致的行为与过滤规则由调用方保证。
+        public static void WriteComponentDataPublic(Entitas.IComponent component, SerializationContext sctx, Utf8JsonWriter writer)
+        {
+            WriteComponentData(writer, component, sctx);
+        }
+
+        public static void PopulateComponentDataPublic(JsonElement data, Entitas.IComponent component, DeserializationContext dctx)
+        {
+            PopulateComponentData(data, component, dctx);
         }
 
         // --- 内部工具 ---
