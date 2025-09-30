@@ -51,6 +51,10 @@ namespace Entitas
         /// the context when you create the entity.
         public int Id => _id;
 
+        /// Optional per-entity class key for serialization strategy selection.
+        /// Set by contexts that support CreateEntity(classKey) or left null otherwise.
+        public string ClassKey => _classKey;
+
         /// The context manages the state of an entity.
         /// Active entities are enabled, destroyed entities are not.
         public bool IsEnabled => _isEnabled;
@@ -87,6 +91,8 @@ namespace Entitas
         ContextInfo _contextInfo;
         IAERC _aerc;
 
+        string _classKey;
+
         IComponent[] _componentsCache;
         int[] _componentIndexesCache;
         string _toStringCache;
@@ -122,6 +128,13 @@ namespace Entitas
         {
             _id = id;
             _isEnabled = true;
+            _classKey = null; // reset class key on reuse
+        }
+
+        // Internal setter for contexts to stamp class key before OnEntityCreated.
+        internal void __SetClassKey(string classKey)
+        {
+            _classKey = classKey;
         }
 
         /// Adds a component at the specified index.

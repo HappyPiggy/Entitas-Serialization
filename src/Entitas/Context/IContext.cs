@@ -38,6 +38,7 @@ namespace Entitas
     public interface IContext<TEntity> : IContext where TEntity : Entity
     {
         TEntity CreateEntity();
+        TEntity CreateEntity(string classKey);
 
         bool HasEntity(TEntity entity);
         TEntity[] GetEntities();
