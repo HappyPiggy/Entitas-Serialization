@@ -65,6 +65,10 @@ namespace Entitas {
         /// release it manually at some point.
         public IAERC aerc { get { return _aerc; } }
 
+        // Optional per-entity class key for serialization strategy selection.
+        // Set by contexts that support CreateEntity(classKey) or left null otherwise.
+        public string ClassKey { get { return _classKey; } }
+
         readonly List<IComponent> _componentBuffer;
         readonly List<int> _indexBuffer;
 
@@ -76,6 +80,8 @@ namespace Entitas {
         Stack<IComponent>[] _componentPools;
         ContextInfo _contextInfo;
         IAERC _aerc;
+
+        string _classKey;
 
         IComponent[] _componentsCache;
         int[] _componentIndicesCache;
@@ -110,6 +116,7 @@ namespace Entitas {
         public void Reactivate(int creationIndex) {
             _creationIndex = creationIndex;
             _isEnabled = true;
+            _classKey = null; // reset class key on reuse
         }
 
         /// Adds a component at the specified index.
@@ -398,6 +405,12 @@ namespace Entitas {
             OnComponentReplaced = null;
             OnComponentRemoved = null;
             OnDestroyEntity = null;
+        }
+
+        // Internal setter for contexts to stamp class key before OnEntityCreated.
+        // Do not call this method manually. This method is called by the context.
+        internal void __SetClassKey(string classKey) {
+            _classKey = classKey;
         }
 
         // Do not call this method manually. This method is called by the context.

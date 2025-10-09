@@ -38,6 +38,10 @@ namespace Entitas {
 
         TEntity CreateEntity();
 
+        // Creates a new entity with a classKey. The classKey will be stamped before
+        // OnEntityCreated is raised so listeners can access it (used by serialization).
+        TEntity CreateEntity(string classKey);
+
         bool HasEntity(TEntity entity);
         TEntity[] GetEntities();
 
