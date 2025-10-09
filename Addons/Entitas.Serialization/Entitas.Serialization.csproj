@@ -8,6 +8,22 @@
     <LangVersion>4</LangVersion>
   </PropertyGroup>
 
+  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|AnyCPU' ">
+    <DebugSymbols>true</DebugSymbols>
+    <DebugType>full</DebugType>
+    <Optimize>false</Optimize>
+    <OutputPath>bin\Debug\</OutputPath>
+    <DefineConstants>DEBUG;</DefineConstants>
+    <ErrorReport>prompt</ErrorReport>
+    <WarningLevel>4</WarningLevel>
+  </PropertyGroup>
+  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|AnyCPU' ">
+    <Optimize>true</Optimize>
+    <OutputPath>bin\Release\</OutputPath>
+    <ErrorReport>prompt</ErrorReport>
+    <WarningLevel>4</WarningLevel>
+  </PropertyGroup>
+
   <ItemGroup>
     <Reference Include="System" />
     <Reference Include="System.Core" />
@@ -27,6 +43,7 @@
   <ItemGroup>
     <Compile Include="Entitas.Serialization\Attributes.cs" />
     <Compile Include="Entitas.Serialization\DeserializationContext.cs" />
+    <Compile Include="Entitas.Serialization\SerializationRunner.cs" />
     <Compile Include="Entitas.Serialization\GeneratedSerializationRegistry.cs" />
     <Compile Include="Entitas.Serialization\IEntitySerializationAdapter.cs" />
     <Compile Include="Entitas.Serialization\IEntitySerializationAdapterProvider.cs" />

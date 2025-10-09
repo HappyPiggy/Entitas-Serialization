@@ -9,12 +9,23 @@ using Newtonsoft.Json.Linq;
 
 namespace Entitas.Serialization {
 
+    // Minimal non-closing wrappers for net35 to keep underlying stream open.
+    internal sealed class NonClosingStreamWriter : StreamWriter {
+        public NonClosingStreamWriter(Stream stream, Encoding encoding) : base(stream, encoding) { }
+        protected override void Dispose(bool disposing) { try { Flush(); } catch { } /* do not close base */ }
+        public override void Close() { try { Flush(); } catch { } /* swallow */ }
+    }
+    internal sealed class NonClosingStreamReader : StreamReader {
+        public NonClosingStreamReader(Stream stream, Encoding encoding) : base(stream, encoding) { }
+        protected override void Dispose(bool disposing) { /* do not close base */ }
+        public override void Close() { /* swallow */ }
+    }
+
     /// JSON.NET based serializer for Entitas 1.13.0 backport.
     public sealed class JsonEntitySerializer {
         public const int SchemaVersion = 2;
 
         public bool WriteBackPersistentIdOnSave { get; set; }
-        public IEntitySerializationAdapter ProviderAdapterForEntity(Entity e, SerializationContext sctx) { return null; }
         public IEntitySerializationAdapterProvider AdapterProvider { get; set; }
         public bool ClearContextsOnLoad { get; set; }
 
@@ -30,7 +41,7 @@ namespace Entitas.Serialization {
             for (int i = 0; i < ctxList.Count; i++)
                 foreach (var e in EnumerateEntities(ctxList[i])) sctx.EnsureRegistered(ctxList[i].contextInfo.name, e);
 
-            using (var sw = new StreamWriter(output, Encoding.UTF8, 4096, true))
+            using (var sw = new NonClosingStreamWriter(output, Encoding.UTF8))
             using (var w = new JsonTextWriter(sw)) {
                 w.Formatting = Formatting.None;
                 w.WriteStartObject();
@@ -51,6 +62,13 @@ namespace Entitas.Serialization {
                     w.WriteEndObject();
                     w.WritePropertyName("vars");
                     w.WriteStartObject();
+                    // write context-level custom variables declared on the concrete context type
+                    foreach (var m in GetSerializableContextMembers(ctx.GetType())) {
+                        var value = GetValue(ctx, m);
+                        if (value == null) continue;
+                        w.WritePropertyName(m.Name);
+                        WriteValue(w, value, sctx);
+                    }
                     w.WriteEndObject();
                     w.WritePropertyName("entities");
                     w.WriteStartArray();
@@ -130,7 +148,7 @@ namespace Entitas.Serialization {
             var desiredCreationIndex = new Dictionary<string, int>();
             var dctx = new DeserializationContext();
 
-            using (var sr = new StreamReader(input, Encoding.UTF8, true, 4096, true))
+            using (var sr = new NonClosingStreamReader(input, Encoding.UTF8))
             using (var r = new JsonTextReader(sr)) {
                 var root = JObject.Load(r);
 
@@ -166,6 +184,18 @@ namespace Entitas.Serialization {
                     var ctxName = (string)ctxElem["name"];
                     IContext ctx;
                     if (!contextsByName.TryGetValue(ctxName, out ctx)) continue;
+
+                    // restore context-level custom variables if present
+                    var varsObj = ctxElem["vars"] as JObject;
+                    if (varsObj != null) {
+                        foreach (var m in GetSerializableContextMembers(ctx.GetType())) {
+                            var token = varsObj[m.Name];
+                            if (token == null) continue;
+                            var mt = GetMemberType(m);
+                            var mv = ReadValue(token, mt, dctx);
+                            SetValue(ctx, m, mv);
+                        }
+                    }
 
                     var typeIndex = BuildTypeIndexMap(ctx);
                     var pidType = FindPersistentIdComponentType(ctx);
@@ -342,6 +372,23 @@ namespace Entitas.Serialization {
             foreach (var p in type.GetProperties(flags)) { if (!p.CanRead || !p.CanWrite) continue; if (Attribute.IsDefined(p, typeof(DontSerializeAttribute))) continue; yield return p; }
         }
 
+        // Only members declared on the concrete context type (not base types)
+        static IEnumerable<MemberInfo> GetSerializableContextMembers(Type ctxType) {
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.DeclaredOnly;
+            foreach (var f in ctxType.GetFields(flags)) {
+                if (f.IsStatic) continue;
+                if (Attribute.IsDefined(f, typeof(DontSerializeComponentAttribute))) continue; // defensive
+                if (Attribute.IsDefined(f, typeof(DontSerializeAttribute))) continue;
+                yield return f;
+            }
+            foreach (var p in ctxType.GetProperties(flags)) {
+                if (!p.CanRead || !p.CanWrite) continue;
+                if (Attribute.IsDefined(p, typeof(DontSerializeComponentAttribute))) continue;
+                if (Attribute.IsDefined(p, typeof(DontSerializeAttribute))) continue;
+                yield return p;
+            }
+        }
+
         static Type GetMemberType(MemberInfo m) { var fi = m as FieldInfo; if (fi != null) return fi.FieldType; var pi = m as PropertyInfo; if (pi != null) return pi.PropertyType; return typeof(object); }
         static object GetValue(object obj, MemberInfo m) { var fi = m as FieldInfo; if (fi != null) return fi.GetValue(obj); var pi = m as PropertyInfo; if (pi != null) return pi.GetValue(obj, null); return null; }
         static void SetValue(object obj, MemberInfo m, object value) { var fi = m as FieldInfo; if (fi != null) { fi.SetValue(obj, value); return; } var pi = m as PropertyInfo; if (pi != null) { pi.SetValue(obj, value, null); return; } }
@@ -364,7 +411,15 @@ namespace Entitas.Serialization {
 
             if (t.IsEnum) { writer.WriteValue(value.ToString()); return; }
 
-            writer.WriteValue(value.ToString());
+            // fallback: recursively write public instance fields/properties of the object
+            writer.WriteStartObject();
+            foreach (var m in GetSerializableMembers(t)) {
+                var v = GetValue(value, m);
+                if (v == null) continue;
+                writer.WritePropertyName(m.Name);
+                WriteValue(writer, v, sctx);
+            }
+            writer.WriteEndObject();
         }
 
         static object ReadValue(JToken token, Type targetType, DeserializationContext dctx) {
@@ -372,16 +427,16 @@ namespace Entitas.Serialization {
                 if (targetType.IsValueType && Nullable.GetUnderlyingType(targetType) == null) return Activator.CreateInstance(targetType);
                 return null;
             }
-            if (targetType == typeof(string)) return (string)token;
-            if (targetType == typeof(bool)) return (bool)token;
-            if (targetType == typeof(byte)) return (byte)token;
-            if (targetType == typeof(sbyte)) return (sbyte)(int)token;
-            if (targetType == typeof(short)) return (short)token;
-            if (targetType == typeof(ushort)) return (ushort)(int)token;
-            if (targetType == typeof(int)) return (int)token;
-            if (targetType == typeof(long)) return (long)token;
-            if (targetType == typeof(uint)) return (uint)(ulong)token;
-            if (targetType == typeof(ulong)) return (ulong)token;
+            if (targetType == typeof(string)) return token.Value<string>();
+            if (targetType == typeof(bool)) return token.Value<bool>();
+            if (targetType == typeof(byte)) return token.Value<byte>();
+            if (targetType == typeof(sbyte)) return token.Value<sbyte>();
+            if (targetType == typeof(short)) return token.Value<short>();
+            if (targetType == typeof(ushort)) return token.Value<ushort>();
+            if (targetType == typeof(int)) return token.Value<int>();
+            if (targetType == typeof(long)) return token.Value<long>();
+            if (targetType == typeof(uint)) return token.Value<uint>();
+            if (targetType == typeof(ulong)) return token.Value<ulong>();
             if (targetType == typeof(float)) { if (token.Type == JTokenType.String) { var s = (string)token; if (string.Equals(s, "NaN", StringComparison.OrdinalIgnoreCase)) return float.NaN; if (string.Equals(s, "Infinity", StringComparison.OrdinalIgnoreCase)) return float.PositiveInfinity; if (string.Equals(s, "-Infinity", StringComparison.OrdinalIgnoreCase)) return float.NegativeInfinity; float fv; if (float.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out fv)) return fv; return 0f; } return (float)token; }
             if (targetType == typeof(double)) { if (token.Type == JTokenType.String) { var s = (string)token; if (string.Equals(s, "NaN", StringComparison.OrdinalIgnoreCase)) return double.NaN; if (string.Equals(s, "Infinity", StringComparison.OrdinalIgnoreCase)) return double.PositiveInfinity; if (string.Equals(s, "-Infinity", StringComparison.OrdinalIgnoreCase)) return double.NegativeInfinity; double dv; if (double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out dv)) return dv; return 0.0; } return (double)token; }
             if (targetType == typeof(decimal)) return (decimal)token;
@@ -403,6 +458,21 @@ namespace Entitas.Serialization {
             }
 
             if (targetType.IsEnum) { return Enum.Parse(targetType, (string)token); }
+
+            // general object: try to construct and populate by matching public members
+            if (token is JObject) {
+                try {
+                    var obj = Activator.CreateInstance(targetType);
+                    foreach (var m in GetSerializableMembers(targetType)) {
+                        var mt = GetMemberType(m);
+                        var jt = ((JObject)token)[m.Name];
+                        if (jt == null) continue;
+                        var mv = ReadValue(jt, mt, dctx);
+                        SetValue(obj, m, mv);
+                    }
+                    return obj;
+                } catch { /* ignore */ }
+            }
 
             return null;
         }

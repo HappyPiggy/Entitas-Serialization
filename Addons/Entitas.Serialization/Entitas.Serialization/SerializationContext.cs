@@ -5,7 +5,8 @@ namespace Entitas.Serialization {
 
     /// Context data for save process: tracks entity -> (contextName, id).
     public sealed class SerializationContext {
-        public readonly Dictionary<Entity, Tuple<string, string>> EntityMeta = new Dictionary<Entity, Tuple<string, string>>(EntityEqualityComparer<Entity>.comparer);
+        struct Meta { public string Context; public string Id; public Meta(string c, string i){ Context=c; Id=i; } }
+        readonly Dictionary<Entity, Meta> EntityMeta = new Dictionary<Entity, Meta>(EntityEqualityComparer<Entity>.comparer);
 
         public void EnsureRegistered(string contextName, Entity entity) {
             if (EntityMeta.ContainsKey(entity)) return;
@@ -23,18 +24,18 @@ namespace Entitas.Serialization {
             } catch { /* ignore */ }
 
             if (id == null) id = Guid.NewGuid().ToString("N");
-            EntityMeta[entity] = Tuple.Create(contextName, id);
+            EntityMeta[entity] = new Meta(contextName, id);
         }
 
         public string GetId(Entity entity) {
-            Tuple<string, string> meta;
+            Meta meta;
             if (!EntityMeta.TryGetValue(entity, out meta)) return Guid.NewGuid().ToString("N");
-            return meta.Item2;
+            return meta.Id;
         }
 
         public string GetContext(Entity entity) {
-            Tuple<string, string> meta;
-            return EntityMeta.TryGetValue(entity, out meta) ? meta.Item1 : string.Empty;
+            Meta meta;
+            return EntityMeta.TryGetValue(entity, out meta) ? meta.Context : string.Empty;
         }
 
         static string tryGetPersistentId(object comp) {
@@ -62,4 +63,3 @@ namespace Entitas.Serialization {
         }
     }
 }
-

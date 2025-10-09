@@ -19,6 +19,23 @@ public sealed class RefComponent : IComponent {
 public sealed class ViewPrefabComponent : IComponent { public string Id; }
 public sealed class LinkedTagComponent : IComponent { }
 
+// Extra types for complex object recursion
+public sealed class ComplexComponent : IComponent { public ComplexValue Data; }
+public sealed class ComplexValue {
+    public int A;
+    public string B;
+    public List<string> Tags;
+    public SubValue Sub;
+    public Dictionary<string, float> Map;
+    public ComplexValue() { }
+}
+public sealed class SubValue {
+    public string Name;
+    public int[] Numbers;
+    public SubValue() { }
+}
+
+[Tag("serialization")]
 class describe_Entitas_Serialization : nspec {
 
     static Context<Entity> Ctx(string name, out int pidIdx, out int nameIdx, out int refIdx) {
@@ -55,7 +72,7 @@ class describe_Entitas_Serialization : nspec {
 
             var s = new JsonEntitySerializer { WriteBackPersistentIdOnSave = true };
             var ms = new MemoryStream();
-            s.Save(new[] { (IContext)src }, ms);
+            SerializationRunner.SaveWithSystems(s, new[] { (IContext)src }, null, ms, dumpJson: false, dumpTo: null);
 
             // Assert JSON has no 'class'
             ms.Position = 0;
@@ -68,7 +85,7 @@ class describe_Entitas_Serialization : nspec {
             int _pid,_name,_ref;
             var dst = Ctx("Test", out _pid, out _name, out _ref);
             ms.Position = 0;
-            s.Load(new[] { (IContext)dst }, ms);
+            SerializationRunner.LoadWithSystems(s, new[] { (IContext)dst }, null, ms);
 
             var loaded = dst.GetEntities();
             loaded.Length.should_be(3);
@@ -121,7 +138,7 @@ class describe_Entitas_Serialization : nspec {
 
             var s = new JsonEntitySerializer { WriteBackPersistentIdOnSave = true, AdapterProvider = provider };
             var ms = new MemoryStream();
-            s.Save(new[] { (IContext)src }, ms);
+            SerializationRunner.SaveWithSystems(s, new[] { (IContext)src }, null, ms, dumpJson: true, dumpTo: null);
 
             // Assert JSON has class=Enemy and data.prefab
             ms.Position = 0;
@@ -140,8 +157,7 @@ class describe_Entitas_Serialization : nspec {
 
             var dst = CtxDemo("Demo", out pidIdx, out nameIdx, out refIdx, out viewIdx, out linkedIdx);
             ms.Position = 0;
-            s.Load(new[] { (IContext)dst }, ms);
-
+            SerializationRunner.LoadWithSystems(s, new[] { (IContext)dst }, null, ms);
             var loaded = dst.GetEntities();
             loaded.Length.should_be(3);
             Entity withRef = null; foreach (var e in loaded) if (e.HasComponent(refIdx)) { withRef = e; break; }
@@ -166,7 +182,7 @@ class describe_Entitas_Serialization : nspec {
 
             var s = new JsonEntitySerializer();
             var ms = new MemoryStream();
-            s.Save(new[] { (IContext)ctx }, ms);
+            SerializationRunner.SaveWithSystems(s, new[] { (IContext)ctx }, null, ms, dumpJson: false, dumpTo: null);
             ms.Position = 0;
             var root = JObject.Load(new JsonTextReader(new StreamReader(ms)));
             var hasRef = false;
@@ -184,7 +200,7 @@ class describe_Entitas_Serialization : nspec {
 
             var s = new JsonEntitySerializer { ClassKeyBlacklist = new HashSet<string> { "Enemy" } };
             var ms = new MemoryStream();
-            s.Save(new[] { (IContext)ctx }, ms);
+            SerializationRunner.SaveWithSystems(s, new[] { (IContext)ctx }, null, ms, dumpJson: false, dumpTo: null);
             ms.Position = 0;
             var root = JObject.Load(new JsonTextReader(new StreamReader(ms)));
             int count = 0; foreach (var e in root["contexts"][0]["entities"]) count++;
@@ -198,11 +214,11 @@ class describe_Entitas_Serialization : nspec {
             for (int i = 0; i < 3; i++) ctx.CreateEntity();
             var s = new JsonEntitySerializer();
             var ms = new MemoryStream();
-            s.Save(new[] { (IContext)ctx }, ms);
+            SerializationRunner.SaveWithSystems(s, new[] { (IContext)ctx }, null, ms, dumpJson: false, dumpTo: null);
             ms.Position = 0;
 
             int _a,_b,_c; var dst = Ctx("State", out _a, out _b, out _c);
-            s.Load(new[] { (IContext)dst }, ms);
+            SerializationRunner.LoadWithSystems(s, new[] { (IContext)dst }, null, ms);
             // Next created entity id should be >= 3
             var next = dst.CreateEntity();
             next.creationIndex.should_be_greater_than(2);
@@ -233,7 +249,7 @@ class describe_Entitas_Serialization : nspec {
 
             var s = new JsonEntitySerializer();
             var ms = new MemoryStream();
-            s.Save(new[] { (IContext)ctx }, ms);
+            SerializationRunner.SaveWithSystems(s, new[] { (IContext)ctx }, null, ms, dumpJson: false, dumpTo: null);
             ms.Position = 0;
             var root = JObject.Load(new JsonTextReader(new StreamReader(ms)));
             bool hasN = false;
@@ -242,14 +258,81 @@ class describe_Entitas_Serialization : nspec {
 
             int _x,_y,_z; var dst = Ctx("Fast", out _x, out _y, out _z);
             ms.Position = 0;
-            s.Load(new[] { (IContext)dst }, ms);
+            SerializationRunner.LoadWithSystems(s, new[] { (IContext)dst }, null, ms);
             var loaded = dst.GetEntities();
             loaded.Length.should_be(1);
             ((NameComponent)loaded[0].GetComponent(nameIdx)).Name.should_be("Hello");
         };
     }
+
+    void when_using_context_vars_and_complex_objects() {
+        it["serializes and restores context vars declared on concrete context"] = () => {
+            // Custom context with vars
+            var names = new[] { "PersistentId", "Name" };
+            var types = new[] { typeof(PersistentIdComponent), typeof(NameComponent) };
+            var info = new ContextInfo("VarsCtx", names, types);
+
+            var src = new VarsContext(types.Length, 0, info);
+            src.Magic = 42; src.Title = "Hello"; src.Temp = 7; // Temp should not persist
+
+            var e = src.CreateEntity();
+            e.AddComponent(1, new NameComponent { Name = "X" });
+
+            var s = new JsonEntitySerializer();
+            var ms = new MemoryStream();
+            SerializationRunner.SaveWithSystems(s, new[] { (IContext)src }, null, ms, dumpJson: false, dumpTo: null);
+
+            // Load into a new context, expect vars restored (Temp stays default)
+            var dst = new VarsContext(types.Length, 0, info);
+            ms.Position = 0;
+            SerializationRunner.LoadWithSystems(s, new[] { (IContext)dst }, null, ms);
+            dst.Magic.should_be(42);
+            dst.Title.should_be("Hello");
+            dst.Temp.should_be(0);
+        };
+
+        it["roundtrips component with nested complex value recursively"] = () => {
+            int pidIdx, nameIdx, complexIdx;
+            var types = new[] { typeof(PersistentIdComponent), typeof(NameComponent), typeof(ComplexComponent) };
+            var names = new[] { "PersistentId", "Name", "Complex" };
+            var info = new ContextInfo("Complex", names, types);
+            var ctx = new Context<Entity>(types.Length, 0, info, e => new SafeAERC(e), () => new Entity());
+            pidIdx = 0; nameIdx = 1; complexIdx = 2;
+
+            var ent = ctx.CreateEntity();
+            var cv = new ComplexValue {
+                A = 1,
+                B = "bb",
+                Tags = new List<string> { "t1", "t2" },
+                Sub = new SubValue { Name = "sub", Numbers = new[] { 7, 8, 9 } },
+                Map = new Dictionary<string, float> { {"p", 3.14f}, {"n", float.NegativeInfinity} }
+            };
+            ent.AddComponent(complexIdx, new ComplexComponent { Data = cv });
+
+            var s = new JsonEntitySerializer();
+            var ms = new MemoryStream();
+            SerializationRunner.SaveWithSystems(s, new[] { (IContext)ctx }, null, ms, dumpJson: true, dumpTo: null);
+
+            int _a,_b,_c; var dst = new Context<Entity>(types.Length, 0, info, e => new SafeAERC(e), () => new Entity());
+            ms.Position = 0;
+            SerializationRunner.LoadWithSystems(s, new[] { (IContext)dst }, null, ms);
+
+            var loaded = dst.GetEntities();
+            loaded.Length.should_be(1);
+            var cc = (ComplexComponent)loaded[0].GetComponent(complexIdx);
+            cc.should_not_be_null();
+            cc.Data.should_not_be_null();
+            cc.Data.A.should_be(1);
+            cc.Data.B.should_be("bb");
+            cc.Data.Tags.Count.should_be(2);
+            cc.Data.Sub.Name.should_be("sub");
+            cc.Data.Sub.Numbers.Length.should_be(3);
+            cc.Data.Map.ContainsKey("p").should_be_true();
+            ((double)cc.Data.Map["p"]).should_be_close_to(3.14, 0.0001);
+        };
+    }
 }
-}
+
 
 // Adapter implementations ----------------------------------------
 sealed class EnemyAdapter : IEntitySerializationAdapter {
@@ -322,4 +405,13 @@ sealed class ClassKeyAdapterProvider : IEntitySerializationAdapterProvider {
     public bool TryGetForJson(IContext ctx, JToken entityJson, out IEntitySerializationAdapter adapter) {
         adapter = null; var key = (string)entityJson["class"]; if (string.IsNullOrEmpty(key)) return false; return _map.TryGetValue(key, out adapter);
     }
+}
+
+// Concrete context with declared vars for serialization
+sealed class VarsContext : Context<Entity> {
+    public int Magic; // field
+    public string Title { get; set; } // property
+    [DontSerialize] public int Temp; // should be ignored
+    public VarsContext(int total, int start, ContextInfo info)
+        : base(total, start, info, (entity) => new SafeAERC(entity), () => new Entity()) { }
 }

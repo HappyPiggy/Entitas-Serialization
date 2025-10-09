@@ -7,8 +7,9 @@
     <OutputType>Exe</OutputType>
     <RootNamespace>Tests</RootNamespace>
     <AssemblyName>Tests</AssemblyName>
-    <TargetFrameworkVersion>v4.6</TargetFrameworkVersion>
+    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
     <ReleaseVersion>1.0.0</ReleaseVersion>
+    <TargetFrameworkProfile />
   </PropertyGroup>
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|AnyCPU' ">
     <DebugSymbols>true</DebugSymbols>
@@ -114,17 +115,7 @@
     <Compile Include="Fixtures\Systems\MultiReactiveSystemSpy.cs" />
   </ItemGroup>
   <Import Project="$(MSBuildBinPath)\Microsoft.CSharp.targets" />
-  <ItemGroup>
-    <Folder Include="Tests\" />
-    <Folder Include="Fixtures\" />
-    <Folder Include="Fixtures\Systems\" />
-    <Folder Include="Tests\Entitas\" />
-    <Folder Include="Tests\Entitas.CodeGeneration\" />
-    <Folder Include="Tests\Entitas.Migration\" />
-    <Folder Include="Tests\Entitas.VisualDebugging.Unity\" />
-    <Folder Include="Tests\Entitas.CodeGeneration\CodeGenerators\" />
-    <Folder Include="Tests\Entitas\Extensions\" />
-  </ItemGroup>
+  <ItemGroup />
   <ItemGroup>
     <ProjectReference Include="..\TestFixtures\TestFixtures.csproj">
       <Project>{6F01CC45-F951-43A5-923E-D3778F9DD435}</Project>
@@ -193,5 +184,8 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="Tests\Entitas.Serialization\describe_Entitas_Serialization.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="app.config" />
   </ItemGroup>
 </Project>

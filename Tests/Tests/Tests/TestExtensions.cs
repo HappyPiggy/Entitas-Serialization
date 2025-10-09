@@ -37,6 +37,8 @@ public static class TestExtensions {
                     .Where(p =>
                         !p.Contains(dir("Generated")) &&
                         !p.Contains(dir("Libraries")) &&
+                        // Also exclude lower-case 'tests' tree which may exist in working copy
+                        !p.Contains(dir("tests")) &&
                         !p.Contains(dir("Tests")) &&
                         !p.Contains(dir("Examples")) &&
                         !p.Contains(dir("Readme")) &&
