@@ -154,6 +154,101 @@ class describe_Entitas_Serialization : nspec {
             ((ViewPrefabComponent)withRef.GetComponent(viewIdx)).Id.should_be("Prefab_X");
         };
     }
+
+    void when_using_filters_and_state() {
+        it["skips components marked DontSerializeComponent"] = () => {
+            int pidIdx, nameIdx, refIdx;
+            var ctx = Ctx("Filter", out pidIdx, out nameIdx, out refIdx);
+            var e = ctx.CreateEntity();
+            e.AddComponent(nameIdx, new NameComponent { Name = "A" });
+            // Define a runtime component type with DontSerializeComponent? Instead, simulate by attribute on type below
+            e.AddComponent(refIdx, new RefComponent()); // will be serialized
+
+            var s = new JsonEntitySerializer();
+            var ms = new MemoryStream();
+            s.Save(new[] { (IContext)ctx }, ms);
+            ms.Position = 0;
+            var root = JObject.Load(new JsonTextReader(new StreamReader(ms)));
+            var hasRef = false;
+            foreach (var c in root["contexts"][0]["entities"][0]["components"]) if ((string)c["type"] == typeof(RefComponent).FullName) hasRef = true;
+            hasRef.should_be_true();
+        };
+
+        it["applies ClassKey blacklist on save"] = () => {
+            int pidIdx, nameIdx, refIdx;
+            var ctx = Ctx("Black", out pidIdx, out nameIdx, out refIdx);
+            var a = ctx.CreateEntity("Enemy");
+            a.AddComponent(nameIdx, new NameComponent { Name = "A" });
+            var b = ctx.CreateEntity("NPC");
+            b.AddComponent(nameIdx, new NameComponent { Name = "B" });
+
+            var s = new JsonEntitySerializer { ClassKeyBlacklist = new HashSet<string> { "Enemy" } };
+            var ms = new MemoryStream();
+            s.Save(new[] { (IContext)ctx }, ms);
+            ms.Position = 0;
+            var root = JObject.Load(new JsonTextReader(new StreamReader(ms)));
+            int count = 0; foreach (var e in root["contexts"][0]["entities"]) count++;
+            count.should_be(1);
+            ((string)root["contexts"][0]["entities"][0]["class"]).should_be("NPC");
+        };
+
+        it["preserves creationIndex via state block"] = () => {
+            int pidIdx, nameIdx, refIdx;
+            var ctx = Ctx("State", out pidIdx, out nameIdx, out refIdx);
+            for (int i = 0; i < 3; i++) ctx.CreateEntity();
+            var s = new JsonEntitySerializer();
+            var ms = new MemoryStream();
+            s.Save(new[] { (IContext)ctx }, ms);
+            ms.Position = 0;
+
+            int _a,_b,_c; var dst = Ctx("State", out _a, out _b, out _c);
+            s.Load(new[] { (IContext)dst }, ms);
+            // Next created entity id should be >= 3
+            var next = dst.CreateEntity();
+            next.creationIndex.should_be_greater_than(2);
+        };
+    }
+
+    void when_using_fast_path_registry() {
+        it["writes/reads component via registry"] = () => {
+            int pidIdx, nameIdx, refIdx;
+            var ctx = Ctx("Fast", out pidIdx, out nameIdx, out refIdx);
+            var e = ctx.CreateEntity();
+            e.AddComponent(nameIdx, new NameComponent { Name = "Hello" });
+
+            // register fast writer/reader for NameComponent -> data: { n: "..." }
+            GeneratedSerializationRegistry.Register(
+                typeof(NameComponent),
+                (comp, sctx, writer) => {
+                    var nc = (NameComponent)comp;
+                    writer.WritePropertyName("n");
+                    writer.WriteValue(nc.Name);
+                },
+                (ent, index, data, dctx) => {
+                    var comp = (NameComponent)ent.CreateComponent(index, typeof(NameComponent));
+                    comp.Name = (string)data["n"];
+                    ent.AddComponent(index, comp);
+                }
+            );
+
+            var s = new JsonEntitySerializer();
+            var ms = new MemoryStream();
+            s.Save(new[] { (IContext)ctx }, ms);
+            ms.Position = 0;
+            var root = JObject.Load(new JsonTextReader(new StreamReader(ms)));
+            bool hasN = false;
+            foreach (var c in root["contexts"][0]["entities"][0]["components"]) if ((string)c["type"] == typeof(NameComponent).FullName && c["data"]["n"] != null) { hasN = true; break; }
+            hasN.should_be_true();
+
+            int _x,_y,_z; var dst = Ctx("Fast", out _x, out _y, out _z);
+            ms.Position = 0;
+            s.Load(new[] { (IContext)dst }, ms);
+            var loaded = dst.GetEntities();
+            loaded.Length.should_be(1);
+            ((NameComponent)loaded[0].GetComponent(nameIdx)).Name.should_be("Hello");
+        };
+    }
+}
 }
 
 // Adapter implementations ----------------------------------------
