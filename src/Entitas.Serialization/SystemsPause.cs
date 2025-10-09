@@ -65,7 +65,8 @@ namespace Entitas.Serialization
             if (!dumpJson)
                 return;
 
-            dumpFilePath ??= Path.Combine(Environment.CurrentDirectory, "entitas_dump.json");
+            // 使用唯一文件名，避免并发测试或多次调用时文件占用冲突
+            dumpFilePath ??= Path.Combine(Environment.CurrentDirectory, $"entitas_dump_{Guid.NewGuid():N}.json");
             Directory.CreateDirectory(Path.GetDirectoryName(dumpFilePath) ?? Environment.CurrentDirectory);
 
             buffer.Position = 0;

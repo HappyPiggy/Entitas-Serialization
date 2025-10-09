@@ -9,18 +9,25 @@ using System.Text.Json;
 
 namespace Entitas.Serialization
 {
-    /// 基于反射 + System.Text.Json 的默认实体序列化器（初版骨架）。
+    /// 基于反射 + System.Text.Json 的实体序列化器。
     /// - 默认路径：对未自定义的实体与组件使用反射进行读写；
-    /// - 自定义路径：若实体实现了生成的包装方法 TryCustomSerialize / TryCustomDeserialize / OnAfterEntityDeserialized，则优先走自定义。
+    /// - 自定义路径：若 AdapterProvider 为实体提供适配器，则优先走适配器；否则回退默认反射。
     public sealed class JsonEntitySerializer
     {
         public const int SchemaVersion = 1;
 
+        // 默认 JSON 选项（用于兜底反序列化）；
+        // 注意：静态存储以便静态辅助方法也能使用。若多实例并存，后创建的实例会覆盖该默认。
+        static JsonSerializerOptions s_DefaultJsonOptions;
         readonly JsonSerializerOptions _jsonOptions;
 
         /// 打开后：保存时若实体没有持久ID组件，将自动创建并写回；
         /// 若已有但 Id 为空，也会写入生成的 Id。
         public bool WriteBackPersistentIdOnSave { get; set; }
+
+        /// 外部适配器提供者。若能根据实体或 JSON 选出适配器，则交由适配器处理；
+        /// 否则使用默认的“反射 + JSON”路径。
+        public IEntitySerializationAdapterProvider AdapterProvider { get; set; }
 
         public JsonEntitySerializer(JsonSerializerOptions options = null)
         {
@@ -29,6 +36,8 @@ namespace Entitas.Serialization
                 WriteIndented = false,
                 IncludeFields = false
             };
+            // 让静态辅助方法也能获得与本实例一致的默认选项
+            s_DefaultJsonOptions = _jsonOptions;
         }
 
         public void Save(IEnumerable<Entitas.IContext> contexts, Stream output)
@@ -61,7 +70,12 @@ namespace Entitas.Serialization
                     // 注册实体的上下文与 pid，用于实体引用令牌
                     sctx.EnsureRegistered(ctx.ContextInfo.Name, e);
 
-                    // 实例级适配器支持已移除（回退上次对话的改动）
+                    // 适配器优先（按实体实例选择）
+                    if (AdapterProvider != null && AdapterProvider.TryGetForEntity(e, sctx, out var adapter))
+                    {
+                        if (adapter.TrySerialize(e, sctx, writer))
+                            continue;
+                    }
 
                     // 可选：保存时自动回写 pid（添加或填充持久ID组件）
                     if (WriteBackPersistentIdOnSave && pidIndex >= 0)
@@ -82,18 +96,25 @@ namespace Entitas.Serialization
                             e.AddComponent(pidIndex, comp);
                         }
                     }
-                    // typed-entity 自定义序列化（实体负责写完整 JSON 对象）
-                    if (TryCustomSerializeEntity(e, sctx, writer))
-                        continue;
-
                     writer.WriteStartObject();
                     writer.WriteString("pid", sctx.GetId(e));
+                    if (!string.IsNullOrEmpty(e.ClassKey))
+                        writer.WriteString("class", e.ClassKey);
                     writer.WritePropertyName("components");
                     writer.WriteStartArray();
 
                     foreach (var comp in e.GetComponents())
                     {
                         if (comp == null) continue;
+                        // 全局跳过带有 DontSerializeComponent 的组件类型
+                        if (Attribute.IsDefined(comp.GetType(), typeof(DontSerializeComponentAttribute)))
+                            continue;
+
+                        // 快路径：若已为该类型注册了强类型 Writer，则优先使用
+                        if (GeneratedSerializationRegistry.TryWriteComponent(comp, sctx, writer))
+                            continue;
+
+                        // 兜底：反射写入
                         writer.WriteStartObject();
                         writer.WriteString("type", comp.GetType().FullName);
                         writer.WritePropertyName("data");
@@ -131,8 +152,16 @@ namespace Entitas.Serialization
 
                 foreach (var eElem in ctxElem.GetProperty("entities").EnumerateArray())
                 {
-                    var pid = eElem.GetProperty("pid").GetString();
-                    var entity = CreateEntity(ctx);
+                    // 更健壮地读取 pid，并在缺失或非法时抛出带上下文的异常
+                    if (!eElem.TryGetProperty("pid", out var pidProp) || pidProp.ValueKind != JsonValueKind.String)
+                        throw new InvalidDataException($"Entity JSON missing string 'pid' in context '{ctxName}'.");
+                    var pid = pidProp.GetString();
+                    if (string.IsNullOrEmpty(pid))
+                        throw new InvalidDataException($"Entity JSON contains empty 'pid' in context '{ctxName}'.");
+                    string classKey = null;
+                    if (eElem.TryGetProperty("class", out var cprop) && cprop.ValueKind == JsonValueKind.String)
+                        classKey = cprop.GetString();
+                    var entity = CreateEntity(ctx, classKey);
                     dctx.IdToEntity[(ctxName, pid)] = entity;
                 }
             }
@@ -152,12 +181,22 @@ namespace Entitas.Serialization
 
                 foreach (var eElem in ctxElem.GetProperty("entities").EnumerateArray())
                 {
-                    var pid = eElem.GetProperty("pid").GetString();
+                    if (!eElem.TryGetProperty("pid", out var pidProp2) || pidProp2.ValueKind != JsonValueKind.String)
+                        throw new InvalidDataException($"Entity JSON missing string 'pid' in context '{ctxName}' during population.");
+                    var pid = pidProp2.GetString();
+                    if (string.IsNullOrEmpty(pid))
+                        throw new InvalidDataException($"Entity JSON contains empty 'pid' in context '{ctxName}' during population.");
                     if (!dctx.IdToEntity.TryGetValue((ctxName, pid), out var entity))
                         continue;
 
-                    // typed-entity 自定义反序列化（实体自己处理整个 JSON 对象）
-                    if (!TryCustomDeserializeEntity(entity, dctx, eElem))
+                    // 适配器优先（按 JSON 选择）；未接管则回退默认反射
+                    var usedAdapter = false;
+                    if (AdapterProvider != null && AdapterProvider.TryGetForJson(ctx, eElem, out var adapter))
+                    {
+                        usedAdapter = adapter.TryDeserialize(entity, dctx, eElem);
+                    }
+
+                    if (!usedAdapter)
                     {
                         // 若存在持久ID组件类型，但 JSON 中未显式包含该组件，则提前创建并设置 Id
                         if (pidIndex >= 0 && !EntityJsonContainsComponent(eElem, pidComponentTypeName))
@@ -179,14 +218,26 @@ namespace Entitas.Serialization
                             if (!typeIndex.TryGetValue(compType, out var index))
                                 continue; // 未知组件（也许版本不匹配），跳过
 
+                            // 全局跳过带有 DontSerializeComponent 的组件类型（不回填）
+                            if (Attribute.IsDefined(compType, typeof(DontSerializeComponentAttribute)))
+                                continue;
+
+                            var dataElem = cElem.GetProperty("data");
+
+                            // 快路径：若已为该类型注册了强类型 Reader，则优先使用
+                            if (GeneratedSerializationRegistry.TryReadComponent(entity, index, compType, dataElem, dctx))
+                                continue;
+
+                            // 兜底：反射回填
                             var comp = entity.CreateComponent(index, compType);
-                            PopulateComponentData(cElem.GetProperty("data"), comp, dctx);
+                            PopulateComponentData(dataElem, comp, dctx);
                             entity.AddComponent(index, comp);
                         }
                     }
 
-                    // After 钩子：typed-entity
-                    InvokeAfterHook(entity, dctx);
+                    // After 钩子：若适配器存在，调用其收尾
+                    if (AdapterProvider != null && AdapterProvider.TryGetForJson(ctx, eElem, out var adapter2))
+                        adapter2.AfterDeserialized(entity, dctx);
                 }
             }
         }
@@ -201,6 +252,7 @@ namespace Entitas.Serialization
         public static void WriteComponentReflective(Entitas.IComponent component, SerializationContext sctx, Utf8JsonWriter writer)
         {
             if (component == null) return;
+            if (Attribute.IsDefined(component.GetType(), typeof(DontSerializeComponentAttribute))) return;
             writer.WriteStartObject();
             writer.WriteString("type", component.GetType().FullName);
             writer.WritePropertyName("data");
@@ -216,6 +268,7 @@ namespace Entitas.Serialization
             {
                 var c = comps[i];
                 if (c == null) continue;
+                if (Attribute.IsDefined(c.GetType(), typeof(DontSerializeComponentAttribute))) continue;
                 if (filter != null && !filter(c)) continue;
                 WriteComponentReflective(c, sctx, writer);
             }
@@ -250,6 +303,18 @@ namespace Entitas.Serialization
             }
         }
 
+        // 供源码生成器写读器调用的桥接方法：仅写入 / 回填 data 内容。
+        // 注意：保持与默认反射路径一致的行为与过滤规则由调用方保证。
+        public static void WriteComponentDataPublic(Entitas.IComponent component, SerializationContext sctx, Utf8JsonWriter writer)
+        {
+            WriteComponentData(writer, component, sctx);
+        }
+
+        public static void PopulateComponentDataPublic(JsonElement data, Entitas.IComponent component, DeserializationContext dctx)
+        {
+            PopulateComponentData(data, component, dctx);
+        }
+
         // --- 内部工具 ---
 
         static IEnumerable<Entitas.Entity> EnumerateEntities(Entitas.IContext ctx)
@@ -269,10 +334,23 @@ namespace Entitas.Serialization
             }
         }
 
-        static Entitas.Entity CreateEntity(Entitas.IContext ctx)
+        static Entitas.Entity CreateEntity(Entitas.IContext ctx, string classKey)
         {
-            var mi = ctx.GetType().GetMethod("CreateEntity", Type.EmptyTypes);
-            var obj = mi?.Invoke(ctx, null);
+            // Prefer CreateEntity(string) if available; fallback to parameterless.
+            var miWithKey = ctx.GetType().GetMethod("CreateEntity", new[] { typeof(string) });
+            object obj;
+            if (miWithKey != null)
+                obj = miWithKey.Invoke(ctx, new object[] { classKey });
+            else
+            {
+                var mi = ctx.GetType().GetMethod("CreateEntity", Type.EmptyTypes);
+                obj = mi?.Invoke(ctx, null);
+                if (obj is Entitas.Entity e && !string.IsNullOrEmpty(classKey))
+                {
+                    var setter = typeof(Entitas.Entity).GetMethod("__SetClassKey", BindingFlags.Instance | BindingFlags.NonPublic);
+                    setter?.Invoke(e, new object[] { classKey });
+                }
+            }
             return (Entitas.Entity)obj;
         }
 
@@ -396,29 +474,7 @@ namespace Entitas.Serialization
             return false;
         }
 
-        static bool TryCustomSerializeEntity(Entitas.Entity entity, SerializationContext sctx, Utf8JsonWriter writer)
-        {
-            var mi = entity.GetType().GetMethod("TryCustomSerialize", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(object), typeof(object) }, null);
-            if (mi == null) return false;
-            var handled = (bool)mi.Invoke(entity, new object[] { sctx, writer });
-            return handled;
-        }
-
-        static bool TryCustomDeserializeEntity(Entitas.Entity entity, DeserializationContext dctx, JsonElement json)
-        {
-            var mi = entity.GetType().GetMethod("TryCustomDeserialize", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(object), typeof(object) }, null);
-            if (mi == null) return false;
-            var handled = (bool)mi.Invoke(entity, new object[] { dctx, json });
-            return handled;
-        }
-
-        static void InvokeAfterHook(Entitas.Entity entity, DeserializationContext dctx)
-        {
-            var mi = entity.GetType().GetMethod("OnAfterEntityDeserialized", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(object) }, null);
-            mi?.Invoke(entity, new object[] { dctx });
-        }
-
-        // 回退：移除 OnEntityCreatedDuringLoad 支持
+        // 回退：移除 OnEntityCreatedDuringLoad 支持与 typed-entity 回调路径
 
         static void WriteComponentData(Utf8JsonWriter writer, Entitas.IComponent component, SerializationContext sctx)
         {
@@ -445,7 +501,15 @@ namespace Entitas.Serialization
                 if (!data.TryGetProperty(m.Name, out var elem))
                     continue;
 
-                object value = ReadValue(elem, GetMemberType(m), dctx);
+                var memberType = GetMemberType(m);
+                object value = ReadValue(elem, memberType, dctx);
+                if (value == null)
+                {
+                    // 若为非可空值类型，回退为默认值，避免赋 null 抛异常
+                    var underlying = Nullable.GetUnderlyingType(memberType);
+                    if (memberType.IsValueType && underlying == null)
+                        value = Activator.CreateInstance(memberType);
+                }
                 SetValue(component, m, value);
             }
         }
@@ -532,10 +596,17 @@ namespace Entitas.Serialization
                     writer.WriteNumberValue(ul);
                     break;
                 case float f:
-                    writer.WriteNumberValue(f);
+                    // System.Text.Json 不支持 NaN/Infinity 的 number 直写，使用字符串保底
+                    if (float.IsNaN(f) || float.IsInfinity(f))
+                        writer.WriteStringValue(f.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    else
+                        writer.WriteNumberValue(f);
                     break;
                 case double d:
-                    writer.WriteNumberValue(d);
+                    if (double.IsNaN(d) || double.IsInfinity(d))
+                        writer.WriteStringValue(d.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    else
+                        writer.WriteNumberValue(d);
                     break;
                 case decimal m:
                     writer.WriteNumberValue(m);
@@ -617,10 +688,34 @@ namespace Entitas.Serialization
                 if (targetType == typeof(ushort)) return (ushort)elem.GetInt32();
                 if (targetType == typeof(int)) return elem.GetInt32();
                 if (targetType == typeof(long)) return elem.GetInt64();
-                if (targetType == typeof(uint)) return (uint)elem.GetInt64();
-                if (targetType == typeof(ulong)) return (ulong)elem.GetInt64();
-                if (targetType == typeof(float)) return elem.GetSingle();
-                if (targetType == typeof(double)) return elem.GetDouble();
+                if (targetType == typeof(uint)) return (uint)elem.GetUInt64();
+                if (targetType == typeof(ulong)) return elem.GetUInt64();
+                if (targetType == typeof(float))
+                {
+                    if (elem.ValueKind == JsonValueKind.String)
+                    {
+                        var s = elem.GetString();
+                        if (string.Equals(s, "NaN", StringComparison.OrdinalIgnoreCase)) return float.NaN;
+                        if (string.Equals(s, "Infinity", StringComparison.OrdinalIgnoreCase)) return float.PositiveInfinity;
+                        if (string.Equals(s, "-Infinity", StringComparison.OrdinalIgnoreCase)) return float.NegativeInfinity;
+                        if (float.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var fv)) return fv;
+                        return null;
+                    }
+                    return elem.GetSingle();
+                }
+                if (targetType == typeof(double))
+                {
+                    if (elem.ValueKind == JsonValueKind.String)
+                    {
+                        var s = elem.GetString();
+                        if (string.Equals(s, "NaN", StringComparison.OrdinalIgnoreCase)) return double.NaN;
+                        if (string.Equals(s, "Infinity", StringComparison.OrdinalIgnoreCase)) return double.PositiveInfinity;
+                        if (string.Equals(s, "-Infinity", StringComparison.OrdinalIgnoreCase)) return double.NegativeInfinity;
+                        if (double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var dv)) return dv;
+                        return null;
+                    }
+                    return elem.GetDouble();
+                }
                 if (targetType == typeof(decimal)) return elem.GetDecimal();
 
                 // 实体引用令牌
@@ -698,8 +793,8 @@ namespace Entitas.Serialization
                     return obj;
                 }
 
-                // 兜底：用 System.Text.Json 反序列化为目标类型
-                return JsonSerializer.Deserialize(elem.GetRawText(), targetType);
+                // 兜底：用 System.Text.Json 反序列化为目标类型（使用默认选项）
+                return JsonSerializer.Deserialize(elem.GetRawText(), targetType, s_DefaultJsonOptions ?? new JsonSerializerOptions { IncludeFields = false, WriteIndented = false });
             }
             catch
             {

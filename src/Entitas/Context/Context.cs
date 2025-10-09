@@ -214,6 +214,42 @@ namespace Entitas
             return entity;
         }
 
+        /// Creates a new entity with a classKey or gets a reusable entity from the
+        /// internal ObjectPool for entities. The classKey will be stamped before
+        /// OnEntityCreated is raised so listeners can access it.
+        public TEntity CreateEntity(string classKey)
+        {
+            TEntity entity;
+
+            if (_reusableEntities.Count > 0)
+            {
+                entity = _reusableEntities.Pop();
+                entity.Reuse(_creationIndex++);
+            }
+            else
+            {
+                entity = _entityFactory();
+                entity.Initialize(_creationIndex++, _totalComponents, _componentPools, _contextInfo, _aercFactory(entity));
+            }
+
+            // stamp class key before events
+            entity.__SetClassKey(classKey);
+
+            _entities.Add(entity);
+            entity.Retain(this);
+            _entitiesCache = null;
+
+            entity.OnComponentAdded += _onEntityChangedDelegate;
+            entity.OnComponentRemoved += _onEntityChangedDelegate;
+            entity.OnComponentReplaced += _onComponentReplacedDelegate;
+            entity.OnEntityReleased += _OnEntityReleasedDelegate;
+            entity.OnDestroyEntity += _OnDestroyEntityDelegate;
+
+            OnEntityCreated?.Invoke(this, entity);
+
+            return entity;
+        }
+
         /// Destroys all entities in the context.
         /// Throws an exception if there are still retained entities.
         public void DestroyAllEntities()
