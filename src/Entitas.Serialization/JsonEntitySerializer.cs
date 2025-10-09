@@ -14,7 +14,7 @@ namespace Entitas.Serialization
     /// - 自定义路径：若 AdapterProvider 为实体提供适配器，则优先走适配器；否则回退默认反射。
     public sealed class JsonEntitySerializer
     {
-        public const int SchemaVersion = 1;
+        public const int SchemaVersion = 2;
 
         // 默认 JSON 选项（用于兜底反序列化）；
         // 注意：静态存储以便静态辅助方法也能使用。若多实例并存，后创建的实例会覆盖该默认。
@@ -28,6 +28,10 @@ namespace Entitas.Serialization
         /// 外部适配器提供者。若能根据实体或 JSON 选出适配器，则交由适配器处理；
         /// 否则使用默认的“反射 + JSON”路径。
         public IEntitySerializationAdapterProvider AdapterProvider { get; set; }
+
+        /// 读取时是否先清空传入的 context（DestroyAllEntities + ResetCreationIndex）。
+        /// 默认开启，以避免与现有实体混合。
+        public bool ClearContextsOnLoad { get; set; } = true;
 
         public JsonEntitySerializer(JsonSerializerOptions options = null)
         {
@@ -58,6 +62,11 @@ namespace Entitas.Serialization
             {
                 writer.WriteStartObject();
                 writer.WriteString("name", ctx.ContextInfo.Name);
+                // 写入 Context 级状态（目前仅 creationIndex），用于保持后续新实体的Id连续性
+                writer.WritePropertyName("state");
+                writer.WriteStartObject();
+                writer.WriteNumber("creationIndex", TryGetCreationIndex(ctx));
+                writer.WriteEndObject();
                 writer.WriteStartArray("entities");
 
                 // 对当前 context，定位持久ID组件类型及索引（若存在）
@@ -142,6 +151,30 @@ namespace Entitas.Serialization
             var dctx = new DeserializationContext();
 
             var contextsByName = contexts.ToDictionary(c => c.ContextInfo.Name, c => c);
+
+            var version = root.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt32() : 1;
+
+            // 读取目标 creationIndex（若有）；同时在需要时清空上下文
+            var desiredCreationIndex = new Dictionary<string, int>();
+            foreach (var ctxElem in root.GetProperty("contexts").EnumerateArray())
+            {
+                var ctxName = ctxElem.GetProperty("name").GetString();
+                if (string.IsNullOrEmpty(ctxName))
+                    continue;
+
+                if (ctxElem.TryGetProperty("state", out var stateElem) && stateElem.ValueKind == JsonValueKind.Object &&
+                    stateElem.TryGetProperty("creationIndex", out var ciElem) && ciElem.ValueKind == JsonValueKind.Number)
+                {
+                    desiredCreationIndex[ctxName] = ciElem.GetInt32();
+                }
+
+                if (ClearContextsOnLoad && contextsByName.TryGetValue(ctxName, out var target))
+                {
+                    // 读取前清空，避免与现有实体混合
+                    // 若存在保留实体导致异常，抛出以提示调用侧先解绑。
+                    target.Reset();
+                }
+            }
 
             // Phase 1: 建壳并建立 (context,pid) -> entity 映射
             foreach (var ctxElem in root.GetProperty("contexts").EnumerateArray())
@@ -238,6 +271,12 @@ namespace Entitas.Serialization
                     // After 钩子：若适配器存在，调用其收尾
                     if (AdapterProvider != null && AdapterProvider.TryGetForJson(ctx, eElem, out var adapter2))
                         adapter2.AfterDeserialized(entity, dctx);
+                }
+
+                // 设置 creationIndex（schema>=2 才有）。在创建完所有实体之后设置，以确保后续新建实体的 Id 与保存时连续。
+                if (version >= 2 && desiredCreationIndex.TryGetValue(ctxName, out var ci))
+                {
+                    TrySetCreationIndex(ctx, ci);
                 }
             }
         }
@@ -366,6 +405,42 @@ namespace Entitas.Serialization
                     map.Add(t, i);
             }
             return map;
+        }
+
+        static int TryGetCreationIndex(Entitas.IContext ctx)
+        {
+            // 优先反射读取 Context<TEntity>._creationIndex
+            var t = ctx.GetType();
+            while (t != null)
+            {
+                var fi = t.GetField("_creationIndex", BindingFlags.Instance | BindingFlags.NonPublic);
+                if (fi != null && fi.FieldType == typeof(int))
+                {
+                    return (int)fi.GetValue(ctx);
+                }
+                t = t.BaseType;
+            }
+
+            // 兜底：取实体最大 Id + 1（可能与真实值不一致，但可用）。
+            var maxId = -1;
+            foreach (var e in EnumerateEntities(ctx))
+                if (e.Id > maxId) maxId = e.Id;
+            return maxId + 1;
+        }
+
+        static void TrySetCreationIndex(Entitas.IContext ctx, int creationIndex)
+        {
+            var t = ctx.GetType();
+            while (t != null)
+            {
+                var fi = t.GetField("_creationIndex", BindingFlags.Instance | BindingFlags.NonPublic);
+                if (fi != null && fi.FieldType == typeof(int))
+                {
+                    fi.SetValue(ctx, creationIndex);
+                    return;
+                }
+                t = t.BaseType;
+            }
         }
 
         static Dictionary<Type, int> BuildTypeIndexMapFromEntity(Entitas.Entity entity)
