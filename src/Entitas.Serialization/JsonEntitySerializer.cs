@@ -67,6 +67,17 @@ namespace Entitas.Serialization
                 writer.WriteStartObject();
                 writer.WriteNumber("creationIndex", TryGetCreationIndex(ctx));
                 writer.WriteEndObject();
+                // 写入 Context 自定义变量（仅序列化该具体类型上声明的公共实例字段/属性）
+                writer.WritePropertyName("vars");
+                writer.WriteStartObject();
+                foreach (var m in GetSerializableContextMembers(ctx.GetType()))
+                {
+                    var value = GetValue(ctx, m);
+                    if (value == null) continue;
+                    writer.WritePropertyName(m.Name);
+                    WriteValue(writer, value, sctx);
+                }
+                writer.WriteEndObject();
                 writer.WriteStartArray("entities");
 
                 // 对当前 context，定位持久ID组件类型及索引（若存在）
@@ -278,6 +289,19 @@ namespace Entitas.Serialization
                 {
                     TrySetCreationIndex(ctx, ci);
                 }
+
+                // 回填 Context 自定义变量（最后进行，保证可解析到实体引用与组件）
+                if (ctxElem.TryGetProperty("vars", out var varsElem) && varsElem.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var m in GetSerializableContextMembers(ctx.GetType()))
+                    {
+                        if (!varsElem.TryGetProperty(m.Name, out var v))
+                            continue;
+                        var targetType = GetMemberType(m);
+                        var value = ReadValue(v, targetType, dctx);
+                        SetValue(ctx, m, value);
+                    }
+                }
             }
         }
 
@@ -405,6 +429,27 @@ namespace Entitas.Serialization
                     map.Add(t, i);
             }
             return map;
+        }
+
+        // 仅返回“在具体 Context 类型上声明”的公共实例字段/属性，且满足序列化条件
+        static IEnumerable<MemberInfo> GetSerializableContextMembers(Type ctxType)
+        {
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.DeclaredOnly;
+            foreach (var f in ctxType.GetFields(flags))
+            {
+                if (f.IsStatic) continue;
+                if (Attribute.IsDefined(f, typeof(DontSerializeComponentAttribute))) continue; // 不适用，但防御
+                if (Attribute.IsDefined(f, typeof(DontSerializeAttribute))) continue;
+                yield return f;
+            }
+
+            foreach (var p in ctxType.GetProperties(flags))
+            {
+                if (!p.CanRead || !p.CanWrite) continue;
+                if (Attribute.IsDefined(p, typeof(DontSerializeComponentAttribute))) continue;
+                if (Attribute.IsDefined(p, typeof(DontSerializeAttribute))) continue;
+                yield return p;
+            }
         }
 
         static int TryGetCreationIndex(Entitas.IContext ctx)
