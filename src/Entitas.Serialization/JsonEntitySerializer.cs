@@ -163,7 +163,7 @@ namespace Entitas.Serialization
 
             var contextsByName = contexts.ToDictionary(c => c.ContextInfo.Name, c => c);
 
-            var version = root.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt32() : 1;
+            var version = root.TryGetProperty("version", out var versionElem) && versionElem.ValueKind == JsonValueKind.Number ? versionElem.GetInt32() : 1;
 
             // 读取目标 creationIndex（若有）；同时在需要时清空上下文
             var desiredCreationIndex = new Dictionary<string, int>();
@@ -295,10 +295,10 @@ namespace Entitas.Serialization
                 {
                     foreach (var m in GetSerializableContextMembers(ctx.GetType()))
                     {
-                        if (!varsElem.TryGetProperty(m.Name, out var v))
+                        if (!varsElem.TryGetProperty(m.Name, out var memberElem))
                             continue;
                         var targetType = GetMemberType(m);
-                        var value = ReadValue(v, targetType, dctx);
+                        var value = ReadValue(memberElem, targetType, dctx);
                         SetValue(ctx, m, value);
                     }
                 }
