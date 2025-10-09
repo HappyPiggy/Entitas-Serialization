@@ -33,6 +33,15 @@ namespace Entitas.Serialization
         /// 默认开启，以避免与现有实体混合。
         public bool ClearContextsOnLoad { get; set; } = true;
 
+        /// 实体保存过滤：
+        /// - 若设置了 ClassKeyBlacklist，命中则跳过；
+        /// - 若设置了 ClassKeyWhitelist（非空），未命中则跳过；
+        /// - 若设置了 EntityFilter，返回 true 才写出；
+        /// - 默认全部写出。
+        public System.Collections.Generic.HashSet<string> ClassKeyWhitelist { get; set; }
+        public System.Collections.Generic.HashSet<string> ClassKeyBlacklist { get; set; }
+        public Func<Entitas.IContext, Entitas.Entity, SerializationContext, bool> EntityFilter { get; set; }
+
         public JsonEntitySerializer(JsonSerializerOptions options = null)
         {
             _jsonOptions = options ?? new JsonSerializerOptions
@@ -87,6 +96,8 @@ namespace Entitas.Serialization
 
                 foreach (var e in EnumerateEntities(ctx))
                 {
+                    if (!ShouldSerializeEntity(ctx, e, sctx))
+                        continue;
                     // 注册实体的上下文与 pid，用于实体引用令牌
                     sctx.EnsureRegistered(ctx.ContextInfo.Name, e);
 
@@ -553,6 +564,21 @@ namespace Entitas.Serialization
                     return;
                 }
             }
+        }
+
+        bool ShouldSerializeEntity(Entitas.IContext ctx, Entitas.Entity e, SerializationContext sctx)
+        {
+            var key = e.ClassKey;
+            if (ClassKeyBlacklist != null && !string.IsNullOrEmpty(key) && ClassKeyBlacklist.Contains(key))
+                return false;
+            if (ClassKeyWhitelist != null && ClassKeyWhitelist.Count > 0)
+            {
+                if (string.IsNullOrEmpty(key) || !ClassKeyWhitelist.Contains(key))
+                    return false;
+            }
+            if (EntityFilter != null)
+                return EntityFilter(ctx, e, sctx);
+            return true;
         }
 
         static bool TryGetPersistentId(object comp, out string pid)
