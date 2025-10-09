@@ -1,4 +1,4 @@
-using System.Collections.Generic;
+using Newtonsoft.Json.Linq;
 
 namespace Entitas.Serialization {
 
@@ -6,7 +6,6 @@ namespace Entitas.Serialization {
     /// the instance (during save) or the entity JSON (during load).
     public interface IEntitySerializationAdapterProvider {
         bool TryGetForEntity(Entity entity, SerializationContext sctx, out IEntitySerializationAdapter adapter);
-        bool TryGetForJson(IContext ctx, Dictionary<string, object> entityJson, out IEntitySerializationAdapter adapter);
+        bool TryGetForJson(IContext ctx, JToken entityJson, out IEntitySerializationAdapter adapter);
     }
 }
-

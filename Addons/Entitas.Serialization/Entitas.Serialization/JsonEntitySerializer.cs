@@ -1,21 +1,20 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text;
-using System.Web.Script.Serialization;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 
 namespace Entitas.Serialization {
 
-    /// Reflection-based JSON serializer for Entitas entities and contexts.
-    /// Backport for Entitas 1.13.0 using JavaScriptSerializer (net35) and
-    /// simple Dictionary<string, object> JSON model internally.
+    /// JSON.NET based serializer for Entitas 1.13.0 backport.
     public sealed class JsonEntitySerializer {
         public const int SchemaVersion = 2;
 
         public bool WriteBackPersistentIdOnSave { get; set; }
+        public IEntitySerializationAdapter ProviderAdapterForEntity(Entity e, SerializationContext sctx) { return null; }
         public IEntitySerializationAdapterProvider AdapterProvider { get; set; }
         public bool ClearContextsOnLoad { get; set; }
 
@@ -23,241 +22,254 @@ namespace Entitas.Serialization {
         public HashSet<string> ClassKeyBlacklist { get; set; }
         public Func<IContext, Entity, SerializationContext, bool> EntityFilter { get; set; }
 
-        readonly JavaScriptSerializer _serializer;
-
-        public JsonEntitySerializer() {
-            _serializer = new JavaScriptSerializer();
-            _serializer.MaxJsonLength = int.MaxValue;
-            ClearContextsOnLoad = true;
-        }
+        public JsonEntitySerializer() { ClearContextsOnLoad = true; }
 
         public void Save(IEnumerable<IContext> contexts, Stream output) {
             var sctx = new SerializationContext();
-
-            // Materialize and pre-register all entities to stabilize ids
             var ctxList = new List<IContext>(contexts);
-            for (int ci = 0; ci < ctxList.Count; ci++) {
-                var c = ctxList[ci];
-                foreach (var e in EnumerateEntities(c)) sctx.EnsureRegistered(c.contextInfo.name, e);
-            }
+            for (int i = 0; i < ctxList.Count; i++)
+                foreach (var e in EnumerateEntities(ctxList[i])) sctx.EnsureRegistered(ctxList[i].contextInfo.name, e);
 
-            var root = new Dictionary<string, object>();
-            root["version"] = SchemaVersion;
-            var ctxArr = new List<object>();
-            root["contexts"] = ctxArr;
+            using (var sw = new StreamWriter(output, Encoding.UTF8, 4096, true))
+            using (var w = new JsonTextWriter(sw)) {
+                w.Formatting = Formatting.None;
+                w.WriteStartObject();
+                w.WritePropertyName("version");
+                w.WriteValue(SchemaVersion);
+                w.WritePropertyName("contexts");
+                w.WriteStartArray();
 
-            for (int ci = 0; ci < ctxList.Count; ci++) {
-                var ctx = ctxList[ci];
-                var ctxObj = new Dictionary<string, object>();
-                ctxObj["name"] = ctx.contextInfo.name;
-                ctxObj["state"] = new Dictionary<string, object> { { "creationIndex", TryGetCreationIndex(ctx) } };
-                ctxObj["vars"] = new Dictionary<string, object>(); // reserved
+                for (int ci = 0; ci < ctxList.Count; ci++) {
+                    var ctx = ctxList[ci];
+                    w.WriteStartObject();
+                    w.WritePropertyName("name");
+                    w.WriteValue(ctx.contextInfo.name);
+                    w.WritePropertyName("state");
+                    w.WriteStartObject();
+                    w.WritePropertyName("creationIndex");
+                    w.WriteValue(TryGetCreationIndex(ctx));
+                    w.WriteEndObject();
+                    w.WritePropertyName("vars");
+                    w.WriteStartObject();
+                    w.WriteEndObject();
+                    w.WritePropertyName("entities");
+                    w.WriteStartArray();
 
-                var componentsTypeIndex = BuildTypeIndexMap(ctx);
-                var pidType = FindPersistentIdComponentType(ctx);
-                var pidIndex = (pidType != null && componentsTypeIndex.ContainsKey(pidType)) ? componentsTypeIndex[pidType] : -1;
+                    var typeIndex = BuildTypeIndexMap(ctx);
+                    var pidType = FindPersistentIdComponentType(ctx);
+                    var pidIndex = (pidType != null && typeIndex.ContainsKey(pidType)) ? typeIndex[pidType] : -1;
 
-                var entitiesArr = new List<object>();
-                ctxObj["entities"] = entitiesArr;
+                    foreach (var e in EnumerateEntities(ctx)) {
+                        if (!ShouldSerializeEntity(ctx, e, sctx)) continue;
+                        sctx.EnsureRegistered(ctx.contextInfo.name, e);
 
-                foreach (var e in EnumerateEntities(ctx)) {
-                    if (!ShouldSerializeEntity(ctx, e, sctx)) continue;
-                    sctx.EnsureRegistered(ctx.contextInfo.name, e);
-
-                    // Adapter first
-                    if (AdapterProvider != null) {
-                        IEntitySerializationAdapter adapter;
-                        var dict = new Dictionary<string, object>();
-                        if (AdapterProvider.TryGetForEntity(e, sctx, out adapter) && adapter != null) {
-                            if (adapter.TrySerialize(e, sctx, dict)) { entitiesArr.Add(dict); continue; }
-                        }
-                    }
-
-                    // Optional: write-back persistent id component
-                    if (WriteBackPersistentIdOnSave && pidIndex >= 0) {
-                        if (e.HasComponent(pidIndex)) {
-                            var comp = e.GetComponent(pidIndex);
-                            string existing;
-                            if (!TryGetPersistentId(comp, out existing) || string.IsNullOrEmpty(existing)) {
-                                TrySetPersistentId(comp, sctx.GetId(e));
-                                e.ReplaceComponent(pidIndex, comp);
+                        if (AdapterProvider != null) {
+                            IEntitySerializationAdapter adapter;
+                            if (AdapterProvider.TryGetForEntity(e, sctx, out adapter) && adapter != null) {
+                                if (adapter.TrySerialize(e, sctx, w)) continue;
                             }
-                        } else {
-                            var comp = e.CreateComponent(pidIndex, pidType);
-                            TrySetPersistentId(comp, sctx.GetId(e));
-                            e.AddComponent(pidIndex, comp);
                         }
+
+                        if (WriteBackPersistentIdOnSave && pidIndex >= 0) {
+                            if (e.HasComponent(pidIndex)) {
+                                var comp = e.GetComponent(pidIndex);
+                                string existing;
+                                if (!TryGetPersistentId(comp, out existing) || string.IsNullOrEmpty(existing)) {
+                                    TrySetPersistentId(comp, sctx.GetId(e));
+                                    e.ReplaceComponent(pidIndex, comp);
+                                }
+                            } else {
+                                var comp = e.CreateComponent(pidIndex, pidType);
+                                TrySetPersistentId(comp, sctx.GetId(e));
+                                e.AddComponent(pidIndex, comp);
+                            }
+                        }
+
+                        w.WriteStartObject();
+                        w.WritePropertyName("pid");
+                        w.WriteValue(sctx.GetId(e));
+                        if (!string.IsNullOrEmpty(e.ClassKey)) { w.WritePropertyName("class"); w.WriteValue(e.ClassKey); }
+                        w.WritePropertyName("components");
+                        w.WriteStartArray();
+
+                        var comps = e.GetComponents();
+                        for (int i = 0; i < comps.Length; i++) {
+                            var comp = comps[i];
+                            if (comp == null) continue;
+                            if (Attribute.IsDefined(comp.GetType(), typeof(DontSerializeComponentAttribute))) continue;
+
+                            if (GeneratedSerializationRegistry.TryWriteComponent(comp, sctx, w)) continue;
+
+                            w.WriteStartObject();
+                            w.WritePropertyName("type");
+                            w.WriteValue(comp.GetType().FullName);
+                            w.WritePropertyName("data");
+                            w.WriteStartObject();
+                            WriteComponentData(w, comp, sctx);
+                            w.WriteEndObject();
+                            w.WriteEndObject();
+                        }
+
+                        w.WriteEndArray(); // components
+                        w.WriteEndObject(); // entity
                     }
 
-                    var eObj = new Dictionary<string, object>();
-                    eObj["pid"] = sctx.GetId(e);
-                    if (!string.IsNullOrEmpty(e.ClassKey)) eObj["class"] = e.ClassKey;
-
-                    var compsArr = new List<object>();
-                    eObj["components"] = compsArr;
-
-                    var comps = e.GetComponents();
-                    for (int i = 0; i < comps.Length; i++) {
-                        var comp = comps[i];
-                        if (comp == null) continue;
-                        if (Attribute.IsDefined(comp.GetType(), typeof(DontSerializeComponentAttribute))) continue;
-
-                        // fast-path
-                        if (GeneratedSerializationRegistry.TryWriteComponent(comp, sctx, compsArr)) continue;
-
-                        var pack = new Dictionary<string, object>();
-                        pack["type"] = comp.GetType().FullName;
-                        var data = new Dictionary<string, object>();
-                        WriteComponentData(data, comp, sctx);
-                        pack["data"] = data;
-                        compsArr.Add(pack);
-                    }
-
-                    entitiesArr.Add(eObj);
+                    w.WriteEndArray(); // entities
+                    w.WriteEndObject(); // context
                 }
 
-                ctxArr.Add(ctxObj);
+                w.WriteEndArray();
+                w.WriteEndObject();
             }
-
-            var json = _serializer.Serialize(root);
-            var bytes = Encoding.UTF8.GetBytes(json);
-            output.Write(bytes, 0, bytes.Length);
         }
 
         public void Load(IEnumerable<IContext> contexts, Stream input) {
             var contextsByName = new Dictionary<string, IContext>();
             foreach (var c in contexts) contextsByName[c.contextInfo.name] = c;
 
-            string json;
-            using (var sr = new StreamReader(input, Encoding.UTF8, true, 4096, true)) {
-                json = sr.ReadToEnd();
-            }
-
-            var root = _serializer.DeserializeObject(json) as Dictionary<string, object>;
-            if (root == null) return;
-
-            // Clear contexts if configured
-            if (ClearContextsOnLoad) {
-                var arr = (IEnumerable)GetObject(root, "contexts");
-                foreach (Dictionary<string, object> ctxElem in arr) {
-                    var ctxName = GetString(ctxElem, "name");
-                    IContext target;
-                    if (!string.IsNullOrEmpty(ctxName) && contextsByName.TryGetValue(ctxName, out target)) {
-                        target.Reset();
-                    }
-                }
-            }
-
             var desiredCreationIndex = new Dictionary<string, int>();
             var dctx = new DeserializationContext();
 
-            // Phase 1: create entities and map ids
-            foreach (Dictionary<string, object> ctxElem in (IEnumerable)GetObject(root, "contexts")) {
-                var ctxName = GetString(ctxElem, "name");
-                IContext ctx;
-                if (!contextsByName.TryGetValue(ctxName, out ctx)) continue;
+            using (var sr = new StreamReader(input, Encoding.UTF8, true, 4096, true))
+            using (var r = new JsonTextReader(sr)) {
+                var root = JObject.Load(r);
 
-                var state = GetObject(ctxElem, "state") as Dictionary<string, object>;
-                if (state != null && state.ContainsKey("creationIndex")) {
-                    desiredCreationIndex[ctxName] = ToInt(state["creationIndex"]);
+                if (ClearContextsOnLoad) {
+                    foreach (var ctxElem in root["contexts"].Children<JObject>()) {
+                        var ctxName = (string)ctxElem["name"];
+                        IContext target;
+                        if (!string.IsNullOrEmpty(ctxName) && contextsByName.TryGetValue(ctxName, out target)) target.Reset();
+                    }
                 }
 
-                foreach (Dictionary<string, object> eElem in (IEnumerable)GetObject(ctxElem, "entities")) {
-                    var pid = GetString(eElem, "pid");
-                    var classKey = GetString(eElem, "class");
-                    if (string.IsNullOrEmpty(pid)) throw new InvalidDataException("Entity JSON missing 'pid'");
-                    var entity = CreateEntity(ctx, classKey);
-                    dctx.Register(ctxName, pid, entity);
+                // Phase 1: create entities
+                foreach (var ctxElem in root["contexts"].Children<JObject>()) {
+                    var ctxName = (string)ctxElem["name"];
+                    IContext ctx;
+                    if (!contextsByName.TryGetValue(ctxName, out ctx)) continue;
+
+                    var state = ctxElem["state"] as JObject;
+                    if (state != null && state["creationIndex"] != null)
+                        desiredCreationIndex[ctxName] = (int)state["creationIndex"];
+
+                    foreach (var eElem in ctxElem["entities"].Children<JObject>()) {
+                        var pid = (string)eElem["pid"];
+                        var classKey = (string)eElem["class"];
+                        if (string.IsNullOrEmpty(pid)) throw new InvalidDataException("Entity JSON missing 'pid'");
+                        var entity = CreateEntity(ctx, classKey);
+                        dctx.Register(ctxName, pid, entity);
+                    }
                 }
+
+                // Phase 2: populate
+                foreach (var ctxElem in root["contexts"].Children<JObject>()) {
+                    var ctxName = (string)ctxElem["name"];
+                    IContext ctx;
+                    if (!contextsByName.TryGetValue(ctxName, out ctx)) continue;
+
+                    var typeIndex = BuildTypeIndexMap(ctx);
+                    var pidType = FindPersistentIdComponentType(ctx);
+                    var pidTypeName = pidType != null ? pidType.FullName : null;
+                    var pidIndex = (pidType != null && typeIndex.ContainsKey(pidType)) ? typeIndex[pidType] : -1;
+
+                    foreach (var eElem in ctxElem["entities"].Children<JObject>()) {
+                        var pid = (string)eElem["pid"];
+                        var entity = dctx.Resolve(ctxName, pid);
+                        if (entity == null) continue;
+
+                        bool usedAdapter = false;
+                        if (AdapterProvider != null) {
+                            IEntitySerializationAdapter adapter;
+                            if (AdapterProvider.TryGetForJson(ctx, eElem, out adapter) && adapter != null)
+                                usedAdapter = adapter.TryDeserialize(entity, dctx, eElem);
+                        }
+
+                        if (!usedAdapter) {
+                            if (pidIndex >= 0 && !EntityJsonContainsComponent(eElem, pidTypeName)) {
+                                var pidComp = entity.CreateComponent(pidIndex, pidType);
+                                TrySetPersistentId(pidComp, pid);
+                                entity.AddComponent(pidIndex, pidComp);
+                            }
+
+                            foreach (var cElem in eElem["components"].Children<JObject>()) {
+                                var typeName = (string)cElem["type"];
+                                if (string.IsNullOrEmpty(typeName)) continue;
+                                var compType = TryResolveComponentType(typeName);
+                                if (compType == null) continue;
+                                int index; if (!typeIndex.TryGetValue(compType, out index)) continue;
+                                if (Attribute.IsDefined(compType, typeof(DontSerializeComponentAttribute))) continue;
+
+                                var data = cElem["data"];
+                                if (GeneratedSerializationRegistry.TryReadComponent(entity, index, compType, data, dctx)) continue;
+
+                                var comp = entity.CreateComponent(index, compType);
+                                PopulateComponentData(data as JObject, comp, dctx);
+                                entity.AddComponent(index, comp);
+                            }
+                        }
+
+                        if (AdapterProvider != null) {
+                            IEntitySerializationAdapter adapter2;
+                            if (AdapterProvider.TryGetForJson(ctx, eElem, out adapter2) && adapter2 != null)
+                                adapter2.AfterDeserialized(entity, dctx);
+                        }
+                    }
+                }
+
+                foreach (var kv in desiredCreationIndex) TrySetCreationIndex(contextsByName[kv.Key], kv.Value);
             }
+        }
 
-            // Phase 2: populate components
-            foreach (Dictionary<string, object> ctxElem in (IEnumerable)GetObject(root, "contexts")) {
-                var ctxName = GetString(ctxElem, "name");
-                IContext ctx;
-                if (!contextsByName.TryGetValue(ctxName, out ctx)) continue;
+        // Adapter helpers ---------------------------------------------------
+        public static void WriteComponentsReflective(Entity entity, SerializationContext sctx, JsonWriter writer, Func<IComponent, bool> filter = null) {
+            var comps = entity.GetComponents();
+            for (int i = 0; i < comps.Length; i++) {
+                var comp = comps[i];
+                if (comp == null) continue;
+                if (Attribute.IsDefined(comp.GetType(), typeof(DontSerializeComponentAttribute))) continue;
+                if (filter != null && !filter(comp)) continue;
 
-                var typeIndex = BuildTypeIndexMap(ctx);
-                var pidType = FindPersistentIdComponentType(ctx);
-                var pidTypeName = pidType != null ? pidType.FullName : null;
-                var pidIndex = (pidType != null && typeIndex.ContainsKey(pidType)) ? typeIndex[pidType] : -1;
-
-                foreach (Dictionary<string, object> eElem in (IEnumerable)GetObject(ctxElem, "entities")) {
-                    var pid = GetString(eElem, "pid");
-                    if (string.IsNullOrEmpty(pid)) throw new InvalidDataException("Entity JSON missing 'pid'");
-                    var entity = dctx.Resolve(ctxName, pid);
-                    if (entity == null) continue;
-
-                    // adapter first
-                    bool usedAdapter = false;
-                    if (AdapterProvider != null) {
-                        IEntitySerializationAdapter adapter;
-                        if (AdapterProvider.TryGetForJson(ctx, eElem, out adapter) && adapter != null) {
-                            usedAdapter = adapter.TryDeserialize(entity, dctx, eElem);
-                        }
-                    }
-
-                    if (!usedAdapter) {
-                        // auto add pid component if missing in json
-                        if (pidIndex >= 0 && !EntityJsonContainsComponent(eElem, pidTypeName)) {
-                            var pidComp = entity.CreateComponent(pidIndex, pidType);
-                            TrySetPersistentId(pidComp, pid);
-                            entity.AddComponent(pidIndex, pidComp);
-                        }
-
-                        foreach (Dictionary<string, object> cElem in (IEnumerable)GetObject(eElem, "components")) {
-                            var typeName = GetString(cElem, "type");
-                            if (string.IsNullOrEmpty(typeName)) continue;
-                            var compType = TryResolveComponentType(typeName);
-                            if (compType == null) continue;
-                            int index;
-                            if (!typeIndex.TryGetValue(compType, out index)) continue;
-                            if (Attribute.IsDefined(compType, typeof(DontSerializeComponentAttribute))) continue;
-
-                            var data = GetObject(cElem, "data") as Dictionary<string, object>;
-                            if (GeneratedSerializationRegistry.TryReadComponent(entity, index, compType, data ?? new Dictionary<string, object>(), dctx)) continue;
-
-                            var comp = entity.CreateComponent(index, compType);
-                            PopulateComponentData(data as Dictionary<string, object>, comp, dctx);
-                            entity.AddComponent(index, comp);
-                        }
-                    }
-
-                    // after hook
-                    if (AdapterProvider != null) {
-                        IEntitySerializationAdapter adapter2;
-                        if (AdapterProvider.TryGetForJson(ctx, eElem, out adapter2) && adapter2 != null) adapter2.AfterDeserialized(entity, dctx);
-                    }
-                }
+                writer.WriteStartObject();
+                writer.WritePropertyName("type");
+                writer.WriteValue(comp.GetType().FullName);
+                writer.WritePropertyName("data");
+                writer.WriteStartObject();
+                WriteComponentData(writer, comp, sctx);
+                writer.WriteEndObject();
+                writer.WriteEndObject();
             }
+        }
 
-            // restore creationIndex
-            foreach (var kv in desiredCreationIndex) TrySetCreationIndex(contextsByName[kv.Key], kv.Value);
+        public static void PopulateComponentsReflective(Entity entity, DeserializationContext dctx, JToken entityJson, Func<string, bool> filter = null) {
+            var typeIndex = BuildTypeIndexMapFromEntity(entity);
+            foreach (var cElem in entityJson["components"].Children<JObject>()) {
+                var typeName = (string)cElem["type"];
+                if (string.IsNullOrEmpty(typeName)) continue;
+                if (filter != null && !filter(typeName)) continue;
+                var compType = TryResolveComponentType(typeName);
+                if (compType == null) continue;
+                int index; if (!typeIndex.TryGetValue(compType, out index)) continue;
+                if (Attribute.IsDefined(compType, typeof(DontSerializeComponentAttribute))) continue;
+
+                var data = cElem["data"];
+                var comp = entity.CreateComponent(index, compType);
+                PopulateComponentData(data as JObject, comp, dctx);
+                entity.AddComponent(index, comp);
+            }
         }
 
         // helpers -----------------------------------------------------------
-
         static IEnumerable<Entity> EnumerateEntities(IContext ctx) {
-            // Use reflection to call generic IContext<TEntity>.GetEntities()
             var mi = ctx.GetType().GetMethod("GetEntities", Type.EmptyTypes);
             if (mi != null) {
                 var obj = mi.Invoke(ctx, null) as Array;
-                if (obj != null) {
-                    for (int i = 0; i < obj.Length; i++) {
-                        var e = obj.GetValue(i) as Entity;
-                        if (e != null) yield return e;
-                    }
-                }
+                if (obj != null) for (int i = 0; i < obj.Length; i++) { var e = obj.GetValue(i) as Entity; if (e != null) yield return e; }
             }
         }
 
         static Entity CreateEntity(IContext ctx, string classKey) {
             var miWithKey = ctx.GetType().GetMethod("CreateEntity", new Type[] { typeof(string) });
-            if (miWithKey != null) {
-                var o = miWithKey.Invoke(ctx, new object[] { classKey });
-                var ee = o as Entity;
-                if (ee != null) return ee;
-            }
+            if (miWithKey != null) { var o = miWithKey.Invoke(ctx, new object[] { classKey }); var ee = o as Entity; if (ee != null) return ee; }
             var mi = ctx.GetType().GetMethod("CreateEntity", Type.EmptyTypes);
             var obj = mi != null ? mi.Invoke(ctx, null) : null;
             var e2 = obj as Entity;
@@ -270,312 +282,157 @@ namespace Entitas.Serialization {
 
         static Dictionary<Type, int> BuildTypeIndexMap(IContext ctx) {
             var map = new Dictionary<Type, int>();
-            var types = ctx.contextInfo.componentTypes;
-            if (types == null) return map;
-            for (int i = 0; i < types.Length; i++) {
-                var t = types[i];
-                if (t != null && !map.ContainsKey(t)) map.Add(t, i);
-            }
+            var types = ctx.contextInfo.componentTypes; if (types == null) return map;
+            for (int i = 0; i < types.Length; i++) { var t = types[i]; if (t != null && !map.ContainsKey(t)) map.Add(t, i); }
+            return map;
+        }
+
+        static Dictionary<Type, int> BuildTypeIndexMapFromEntity(Entity entity) {
+            var map = new Dictionary<Type, int>();
+            var types = entity.ContextInfo.componentTypes; if (types == null) return map;
+            for (int i = 0; i < types.Length; i++) { var t = types[i]; if (t != null && !map.ContainsKey(t)) map.Add(t, i); }
             return map;
         }
 
         static int TryGetCreationIndex(IContext ctx) {
-            // read private _creationIndex field
             var t = ctx.GetType();
-            while (t != null) {
-                var fi = t.GetField("_creationIndex", BindingFlags.Instance | BindingFlags.NonPublic);
-                if (fi != null && fi.FieldType == typeof(int)) return (int)fi.GetValue(ctx);
-                t = t.BaseType;
-            }
+            while (t != null) { var fi = t.GetField("_creationIndex", BindingFlags.Instance | BindingFlags.NonPublic); if (fi != null && fi.FieldType == typeof(int)) return (int)fi.GetValue(ctx); t = t.BaseType; }
             return 0;
         }
 
         static void TrySetCreationIndex(IContext ctx, int creationIndex) {
             var t = ctx.GetType();
-            while (t != null) {
-                var fi = t.GetField("_creationIndex", BindingFlags.Instance | BindingFlags.NonPublic);
-                if (fi != null && fi.FieldType == typeof(int)) { fi.SetValue(ctx, creationIndex); return; }
-                t = t.BaseType;
-            }
+            while (t != null) { var fi = t.GetField("_creationIndex", BindingFlags.Instance | BindingFlags.NonPublic); if (fi != null && fi.FieldType == typeof(int)) { fi.SetValue(ctx, creationIndex); return; } t = t.BaseType; }
         }
 
         static Type FindPersistentIdComponentType(IContext ctx) {
-            var types = ctx.contextInfo.componentTypes;
-            if (types == null) return null;
-            for (int i = 0; i < types.Length; i++) {
-                var t = types[i];
-                if (t == null) continue;
-                if (typeof(IPersistentIdComponent).IsAssignableFrom(t)) return t;
-                if (t.Name == "PersistentIdComponent") return t;
-            }
+            var types = ctx.contextInfo.componentTypes; if (types == null) return null;
+            for (int i = 0; i < types.Length; i++) { var t = types[i]; if (t == null) continue; if (typeof(IPersistentIdComponent).IsAssignableFrom(t)) return t; if (t.Name == "PersistentIdComponent") return t; }
             return null;
         }
 
-        static bool EntityJsonContainsComponent(Dictionary<string, object> entityElem, string fullTypeName) {
+        static bool EntityJsonContainsComponent(JToken entityElem, string fullTypeName) {
             if (string.IsNullOrEmpty(fullTypeName)) return false;
-            var arr = GetObject(entityElem, "components") as IEnumerable;
-            if (arr == null) return false;
-            foreach (Dictionary<string, object> c in arr) {
-                var tn = GetString(c, "type");
-                if (tn == fullTypeName) return true;
-            }
+            foreach (var c in entityElem["components"].Children<JObject>()) if ((string)c["type"] == fullTypeName) return true;
             return false;
         }
 
-        static void WriteComponentData(Dictionary<string, object> data, IComponent component, SerializationContext sctx) {
+        static void WriteComponentData(JsonWriter writer, IComponent component, SerializationContext sctx) {
             var type = component.GetType();
             foreach (var m in GetSerializableMembers(type)) {
-                var name = m.Name;
-                var value = GetValue(component, m);
-                if (value == null) continue;
-                data[name] = BoxValue(value, sctx);
+                var name = m.Name; var value = GetValue(component, m); if (value == null) continue; writer.WritePropertyName(name); WriteValue(writer, value, sctx);
             }
         }
 
-        static void PopulateComponentData(Dictionary<string, object> data, IComponent component, DeserializationContext dctx) {
+        static void PopulateComponentData(JObject data, IComponent component, DeserializationContext dctx) {
             if (data == null) return;
             var type = component.GetType();
             foreach (var m in GetSerializableMembers(type)) {
-                object raw;
-                if (!data.TryGetValue(m.Name, out raw)) continue;
+                var token = data[m.Name];
+                if (token == null) continue;
                 var mt = GetMemberType(m);
-                var val = UnboxValue(raw, mt, dctx);
+                var val = ReadValue(token, mt, dctx);
                 SetValue(component, m, val);
             }
         }
 
         static IEnumerable<MemberInfo> GetSerializableMembers(Type type) {
             const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public;
-            foreach (var f in type.GetFields(flags)) {
-                if (f.IsStatic) continue;
-                if (Attribute.IsDefined(f, typeof(DontSerializeAttribute))) continue;
-                yield return f;
-            }
-            foreach (var p in type.GetProperties(flags)) {
-                if (!p.CanRead || !p.CanWrite) continue;
-                if (Attribute.IsDefined(p, typeof(DontSerializeAttribute))) continue;
-                yield return p;
-            }
+            foreach (var f in type.GetFields(flags)) { if (f.IsStatic) continue; if (Attribute.IsDefined(f, typeof(DontSerializeAttribute))) continue; yield return f; }
+            foreach (var p in type.GetProperties(flags)) { if (!p.CanRead || !p.CanWrite) continue; if (Attribute.IsDefined(p, typeof(DontSerializeAttribute))) continue; yield return p; }
         }
 
-        static Type GetMemberType(MemberInfo m) {
-            var fi = m as FieldInfo; if (fi != null) return fi.FieldType;
-            var pi = m as PropertyInfo; if (pi != null) return pi.PropertyType;
-            return typeof(object);
-        }
+        static Type GetMemberType(MemberInfo m) { var fi = m as FieldInfo; if (fi != null) return fi.FieldType; var pi = m as PropertyInfo; if (pi != null) return pi.PropertyType; return typeof(object); }
+        static object GetValue(object obj, MemberInfo m) { var fi = m as FieldInfo; if (fi != null) return fi.GetValue(obj); var pi = m as PropertyInfo; if (pi != null) return pi.GetValue(obj, null); return null; }
+        static void SetValue(object obj, MemberInfo m, object value) { var fi = m as FieldInfo; if (fi != null) { fi.SetValue(obj, value); return; } var pi = m as PropertyInfo; if (pi != null) { pi.SetValue(obj, value, null); return; } }
 
-        static object GetValue(object obj, MemberInfo m) {
-            var fi = m as FieldInfo; if (fi != null) return fi.GetValue(obj);
-            var pi = m as PropertyInfo; if (pi != null) return pi.GetValue(obj, null);
-            return null;
-        }
-
-        static void SetValue(object obj, MemberInfo m, object value) {
-            var fi = m as FieldInfo; if (fi != null) { fi.SetValue(obj, value); return; }
-            var pi = m as PropertyInfo; if (pi != null) { pi.SetValue(obj, value, null); return; }
-        }
-
-        static object BoxValue(object value, SerializationContext sctx) {
-            if (value == null) return null;
+        static void WriteValue(JsonWriter writer, object value, SerializationContext sctx) {
+            if (value == null) { writer.WriteNull(); return; }
             var t = value.GetType();
-            if (t == typeof(string) || t == typeof(bool) || t.IsPrimitive || t == typeof(decimal)) return value;
+            if (t == typeof(string)) { writer.WriteValue((string)value); return; }
+            if (t == typeof(bool)) { writer.WriteValue((bool)value); return; }
+            if (t == typeof(byte) || t == typeof(sbyte) || t == typeof(short) || t == typeof(ushort) || t == typeof(int) || t == typeof(uint) || t == typeof(long) || t == typeof(ulong)) { writer.WriteValue(Convert.ToInt64(value)); return; }
+            if (t == typeof(float)) { var f = (float)value; if (float.IsNaN(f) || float.IsInfinity(f)) writer.WriteValue(f.ToString(System.Globalization.CultureInfo.InvariantCulture)); else writer.WriteValue(f); return; }
+            if (t == typeof(double)) { var d = (double)value; if (double.IsNaN(d) || double.IsInfinity(d)) writer.WriteValue(d.ToString(System.Globalization.CultureInfo.InvariantCulture)); else writer.WriteValue(d); return; }
+            if (t == typeof(decimal)) { writer.WriteValue((decimal)value); return; }
 
-            // floats/doubles special cases
-            if (t == typeof(float)) {
-                var f = (float)value;
-                if (float.IsNaN(f) || float.IsInfinity(f)) return f.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                return f;
-            }
-            if (t == typeof(double)) {
-                var d = (double)value;
-                if (double.IsNaN(d) || double.IsInfinity(d)) return d.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                return d;
-            }
+            if (value is Entity) { var e = (Entity)value; writer.WriteStartObject(); writer.WritePropertyName("context"); writer.WriteValue(sctx.GetContext(e)); writer.WritePropertyName("id"); writer.WriteValue(sctx.GetId(e)); writer.WriteEndObject(); return; }
 
-            // Entity reference token
-            if (value is Entity) {
-                var e = (Entity)value;
-                return new Dictionary<string, object> {
-                    { "context", sctx.GetContext(e) },
-                    { "id", sctx.GetId(e) }
-                };
-            }
+            var arr = value as Array; if (arr != null) { writer.WriteStartArray(); for (int i = 0; i < arr.Length; i++) WriteValue(writer, arr.GetValue(i), sctx); writer.WriteEndArray(); return; }
+            var ilist = value as System.Collections.IList; if (ilist != null) { writer.WriteStartArray(); foreach (var x in ilist) WriteValue(writer, x, sctx); writer.WriteEndArray(); return; }
+            var idict = value as System.Collections.IDictionary; if (idict != null) { writer.WriteStartArray(); foreach (System.Collections.DictionaryEntry de in idict) { writer.WriteStartObject(); writer.WritePropertyName("k"); WriteValue(writer, de.Key, sctx); writer.WritePropertyName("v"); WriteValue(writer, de.Value, sctx); writer.WriteEndObject(); } writer.WriteEndArray(); return; }
 
-            // Arrays
-            var arr = value as Array;
-            if (arr != null) {
-                var list = new List<object>(arr.Length);
-                for (int i = 0; i < arr.Length; i++) list.Add(BoxValue(arr.GetValue(i), sctx));
-                return list;
-            }
+            if (t.IsEnum) { writer.WriteValue(value.ToString()); return; }
 
-            // List<T>
-            var ilist = value as IList;
-            if (ilist != null) {
-                var list = new List<object>(ilist.Count);
-                foreach (var x in ilist) list.Add(BoxValue(x, sctx));
-                return list;
-            }
-
-            // Dictionary<K,V> -> array of {k,v}
-            var idict = value as IDictionary;
-            if (idict != null) {
-                var entries = new List<object>();
-                foreach (DictionaryEntry de in idict) {
-                    entries.Add(new Dictionary<string, object> {
-                        { "k", BoxValue(de.Key, sctx) },
-                        { "v", BoxValue(de.Value, sctx) }
-                    });
-                }
-                return entries;
-            }
-
-            // Fallback: ToString
-            return value.ToString();
+            writer.WriteValue(value.ToString());
         }
 
-        static object UnboxValue(object raw, Type targetType, DeserializationContext dctx) {
-            if (raw == null) {
-                // value types fallback to default
-                if (targetType.IsValueType && Nullable.GetUnderlyingType(targetType) == null)
-                    return Activator.CreateInstance(targetType);
+        static object ReadValue(JToken token, Type targetType, DeserializationContext dctx) {
+            if (token == null || token.Type == JTokenType.Null) {
+                if (targetType.IsValueType && Nullable.GetUnderlyingType(targetType) == null) return Activator.CreateInstance(targetType);
                 return null;
             }
+            if (targetType == typeof(string)) return (string)token;
+            if (targetType == typeof(bool)) return (bool)token;
+            if (targetType == typeof(byte)) return (byte)token;
+            if (targetType == typeof(sbyte)) return (sbyte)(int)token;
+            if (targetType == typeof(short)) return (short)token;
+            if (targetType == typeof(ushort)) return (ushort)(int)token;
+            if (targetType == typeof(int)) return (int)token;
+            if (targetType == typeof(long)) return (long)token;
+            if (targetType == typeof(uint)) return (uint)(ulong)token;
+            if (targetType == typeof(ulong)) return (ulong)token;
+            if (targetType == typeof(float)) { if (token.Type == JTokenType.String) { var s = (string)token; if (string.Equals(s, "NaN", StringComparison.OrdinalIgnoreCase)) return float.NaN; if (string.Equals(s, "Infinity", StringComparison.OrdinalIgnoreCase)) return float.PositiveInfinity; if (string.Equals(s, "-Infinity", StringComparison.OrdinalIgnoreCase)) return float.NegativeInfinity; float fv; if (float.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out fv)) return fv; return 0f; } return (float)token; }
+            if (targetType == typeof(double)) { if (token.Type == JTokenType.String) { var s = (string)token; if (string.Equals(s, "NaN", StringComparison.OrdinalIgnoreCase)) return double.NaN; if (string.Equals(s, "Infinity", StringComparison.OrdinalIgnoreCase)) return double.PositiveInfinity; if (string.Equals(s, "-Infinity", StringComparison.OrdinalIgnoreCase)) return double.NegativeInfinity; double dv; if (double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out dv)) return dv; return 0.0; } return (double)token; }
+            if (targetType == typeof(decimal)) return (decimal)token;
 
-            if (targetType == typeof(string)) return raw as string;
-            if (targetType == typeof(bool)) return Convert.ToBoolean(raw);
-            if (targetType == typeof(byte)) return Convert.ToByte(raw);
-            if (targetType == typeof(sbyte)) return Convert.ToSByte(raw);
-            if (targetType == typeof(short)) return Convert.ToInt16(raw);
-            if (targetType == typeof(ushort)) return Convert.ToUInt16(raw);
-            if (targetType == typeof(int)) return Convert.ToInt32(raw);
-            if (targetType == typeof(long)) return Convert.ToInt64(raw);
-            if (targetType == typeof(uint)) return Convert.ToUInt32(raw);
-            if (targetType == typeof(ulong)) return Convert.ToUInt64(raw);
-            if (targetType == typeof(float)) {
-                if (raw is string) {
-                    float fv; if (float.TryParse((string)raw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out fv)) return fv; return 0f;
-                }
-                return Convert.ToSingle(raw);
-            }
-            if (targetType == typeof(double)) {
-                if (raw is string) {
-                    double dv; if (double.TryParse((string)raw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out dv)) return dv; return 0.0;
-                }
-                return Convert.ToDouble(raw);
-            }
-            if (targetType == typeof(decimal)) return Convert.ToDecimal(raw);
-
-            // Entity reference token
             if (typeof(Entity).IsAssignableFrom(targetType)) {
-                var dict = raw as Dictionary<string, object>;
-                if (dict != null) {
-                    var ctxName = GetString(dict, "context");
-                    var id = GetString(dict, "id");
-                    if (!string.IsNullOrEmpty(ctxName) && !string.IsNullOrEmpty(id)) return dctx.Resolve(ctxName, id);
-                }
-                return null;
+                var ctxName = (string)token["context"]; var id = (string)token["id"]; if (!string.IsNullOrEmpty(ctxName) && !string.IsNullOrEmpty(id)) return dctx.Resolve(ctxName, id); return null;
             }
 
-            // Arrays
-            if (targetType.IsArray) {
-                var et = targetType.GetElementType();
-                var list = new List<object>();
-                var arr = raw as IEnumerable; if (arr != null) foreach (var x in arr) list.Add(UnboxValue(x, et, dctx));
-                var created = Array.CreateInstance(et, list.Count);
-                for (int i = 0; i < list.Count; i++) created.SetValue(list[i], i);
-                return created;
+            if (targetType.IsArray && token is JArray) {
+                var et = targetType.GetElementType(); var arr = (JArray)token; var created = Array.CreateInstance(et, arr.Count); for (int i = 0; i < arr.Count; i++) created.SetValue(ReadValue(arr[i], et, dctx), i); return created;
             }
 
-            // List<T>
             if (targetType.IsGenericType && targetType.GetGenericTypeDefinition() == typeof(List<>)) {
-                var et = targetType.GetGenericArguments()[0];
-                var list = (IList)Activator.CreateInstance(targetType);
-                var arr = raw as IEnumerable; if (arr != null) foreach (var x in arr) list.Add(UnboxValue(x, et, dctx));
-                return list;
+                var et = targetType.GetGenericArguments()[0]; var list = (System.Collections.IList)Activator.CreateInstance(targetType); foreach (var x in token.Children()) list.Add(ReadValue(x, et, dctx)); return list;
             }
 
-            // Dictionary<K,V> (array of {k,v})
             if (targetType.IsGenericType && targetType.GetGenericTypeDefinition() == typeof(Dictionary<,>)) {
-                var args = targetType.GetGenericArguments();
-                var kt = args[0]; var vt = args[1];
-                var dict = (IDictionary)Activator.CreateInstance(targetType);
-                var arr = raw as IEnumerable; if (arr != null) {
-                    foreach (Dictionary<string, object> pair in arr) {
-                        var k = UnboxValue(pair["k"], kt, dctx);
-                        var v = UnboxValue(pair["v"], vt, dctx);
-                        dict.Add(k, v);
-                    }
-                }
-                return dict;
+                var args = targetType.GetGenericArguments(); var kt = args[0]; var vt = args[1]; var dict = (System.Collections.IDictionary)Activator.CreateInstance(targetType); foreach (var pair in token.Children<JObject>()) { var k = ReadValue(pair["k"], kt, dctx); var v = ReadValue(pair["v"], vt, dctx); dict.Add(k, v); } return dict;
             }
 
-            // Enums from string name
-            if (targetType.IsEnum) {
-                var s = raw as string; if (s != null) return Enum.Parse(targetType, s);
-                return Activator.CreateInstance(targetType);
-            }
+            if (targetType.IsEnum) { return Enum.Parse(targetType, (string)token); }
 
-            // Fallback: if raw is string and target is not primitive, return null
             return null;
         }
 
         static bool TryGetPersistentId(object comp, out string pid) {
-            var pidComp = comp as IPersistentIdComponent;
-            if (pidComp != null) { pid = pidComp.Id; return true; }
-
+            var pidComp = comp as IPersistentIdComponent; if (pidComp != null) { pid = pidComp.Id; return true; }
             var t = comp.GetType();
-            var mi = t.GetMember("Id", BindingFlags.Instance | BindingFlags.Public);
-            if (mi != null && mi.Length > 0) {
-                var fi = mi[0] as FieldInfo; if (fi != null && fi.FieldType == typeof(string)) { pid = (string)fi.GetValue(comp); return true; }
-                var pi = mi[0] as PropertyInfo; if (pi != null && pi.CanRead && pi.PropertyType == typeof(string)) { pid = (string)pi.GetValue(comp, null); return true; }
-            }
-            mi = t.GetMember("Value", BindingFlags.Instance | BindingFlags.Public);
-            if (mi != null && mi.Length > 0) {
-                var fi = mi[0] as FieldInfo; if (fi != null && fi.FieldType == typeof(string)) { pid = (string)fi.GetValue(comp); return true; }
-                var pi = mi[0] as PropertyInfo; if (pi != null && pi.CanRead && pi.PropertyType == typeof(string)) { pid = (string)pi.GetValue(comp, null); return true; }
-            }
+            var mi = t.GetMember("Id", BindingFlags.Instance | BindingFlags.Public); if (mi != null && mi.Length > 0) { var fi = mi[0] as FieldInfo; if (fi != null && fi.FieldType == typeof(string)) { pid = (string)fi.GetValue(comp); return true; } var pi = mi[0] as PropertyInfo; if (pi != null && pi.CanRead && pi.PropertyType == typeof(string)) { pid = (string)pi.GetValue(comp, null); return true; } }
+            mi = t.GetMember("Value", BindingFlags.Instance | BindingFlags.Public); if (mi != null && mi.Length > 0) { var fi = mi[0] as FieldInfo; if (fi != null && fi.FieldType == typeof(string)) { pid = (string)fi.GetValue(comp); return true; } var pi = mi[0] as PropertyInfo; if (pi != null && pi.CanRead && pi.PropertyType == typeof(string)) { pid = (string)pi.GetValue(comp, null); return true; } }
             pid = null; return false;
         }
 
         static void TrySetPersistentId(object comp, string pid) {
-            var pidComp = comp as IPersistentIdComponent;
-            if (pidComp != null) { pidComp.Id = pid; return; }
-
+            var pidComp = comp as IPersistentIdComponent; if (pidComp != null) { pidComp.Id = pid; return; }
             var t = comp.GetType();
-            var mi = t.GetMember("Id", BindingFlags.Instance | BindingFlags.Public);
-            if (mi != null && mi.Length > 0) {
-                var fi = mi[0] as FieldInfo; if (fi != null && fi.FieldType == typeof(string)) { fi.SetValue(comp, pid); return; }
-                var pi = mi[0] as PropertyInfo; if (pi != null && pi.CanWrite && pi.PropertyType == typeof(string)) { pi.SetValue(comp, pid, null); return; }
-            }
-            mi = t.GetMember("Value", BindingFlags.Instance | BindingFlags.Public);
-            if (mi != null && mi.Length > 0) {
-                var fi = mi[0] as FieldInfo; if (fi != null && fi.FieldType == typeof(string)) { fi.SetValue(comp, pid); return; }
-                var pi = mi[0] as PropertyInfo; if (pi != null && pi.CanWrite && pi.PropertyType == typeof(string)) { pi.SetValue(comp, pid, null); return; }
-            }
+            var mi = t.GetMember("Id", BindingFlags.Instance | BindingFlags.Public); if (mi != null && mi.Length > 0) { var fi = mi[0] as FieldInfo; if (fi != null && fi.FieldType == typeof(string)) { fi.SetValue(comp, pid); return; } var pi = mi[0] as PropertyInfo; if (pi != null && pi.CanWrite && pi.PropertyType == typeof(string)) { pi.SetValue(comp, pid, null); return; } }
+            mi = t.GetMember("Value", BindingFlags.Instance | BindingFlags.Public); if (mi != null && mi.Length > 0) { var fi = mi[0] as FieldInfo; if (fi != null && fi.FieldType == typeof(string)) { fi.SetValue(comp, pid); return; } var pi = mi[0] as PropertyInfo; if (pi != null && pi.CanWrite && pi.PropertyType == typeof(string)) { pi.SetValue(comp, pid, null); return; } }
         }
 
         bool ShouldSerializeEntity(IContext ctx, Entity e, SerializationContext sctx) {
             var key = e.ClassKey;
             if (ClassKeyBlacklist != null && !string.IsNullOrEmpty(key) && ClassKeyBlacklist.Contains(key)) return false;
-            if (ClassKeyWhitelist != null && ClassKeyWhitelist.Count > 0) {
-                if (string.IsNullOrEmpty(key) || !ClassKeyWhitelist.Contains(key)) return false;
-            }
+            if (ClassKeyWhitelist != null && ClassKeyWhitelist.Count > 0) { if (string.IsNullOrEmpty(key) || !ClassKeyWhitelist.Contains(key)) return false; }
             if (EntityFilter != null) return EntityFilter(ctx, e, sctx);
             return true;
         }
 
-        static object GetObject(Dictionary<string, object> dict, string key) { object v; dict.TryGetValue(key, out v); return v; }
-        static string GetString(Dictionary<string, object> dict, string key) { var v = GetObject(dict, key); return v as string; }
-        static int ToInt(object o) { try { return Convert.ToInt32(o); } catch { return 0; } }
-
         static Type TryResolveComponentType(string fullName) {
-            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies()) {
-                var t = asm.GetType(fullName, false, false);
-                if (t != null) return t;
-            }
+            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies()) { var t = asm.GetType(fullName, false, false); if (t != null) return t; }
             return null;
         }
     }
 }
-

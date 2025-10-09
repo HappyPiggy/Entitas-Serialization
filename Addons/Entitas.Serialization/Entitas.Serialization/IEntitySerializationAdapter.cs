@@ -1,21 +1,20 @@
-using System.Collections.Generic;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 
 namespace Entitas.Serialization {
 
     /// Adapter that can fully take over serialization and deserialization
-    /// for a class of entities. This backport uses Dictionary<string, object>
-    /// as the JSON representation to avoid dependency on a specific JSON DOM.
+    /// for a class of entities (JSON.NET variant for net35 backport).
     public interface IEntitySerializationAdapter {
-        // Write a full entity object: { pid, class, components: [] }
+        // Write a full entity object to the provided writer.
         // Return true if handled; false to fall back to default reflective path.
-        bool TrySerialize(Entity entity, SerializationContext sctx, Dictionary<string, object> entityJson);
+        bool TrySerialize(Entity entity, SerializationContext sctx, JsonWriter writer);
 
         // Read from entityJson to populate components into entity.
         // Return true if handled; false to fall back to default reflective path.
-        bool TryDeserialize(Entity entity, DeserializationContext dctx, Dictionary<string, object> entityJson);
+        bool TryDeserialize(Entity entity, DeserializationContext dctx, JToken entityJson);
 
         // Optional: invoked after entity is fully restored (either by adapter or default path).
         void AfterDeserialized(Entity entity, DeserializationContext dctx);
     }
 }
-
