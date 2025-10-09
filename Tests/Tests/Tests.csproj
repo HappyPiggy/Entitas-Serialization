@@ -191,4 +191,7 @@
       <Name>Entitas.Blueprints.CodeGeneration.Plugins</Name>
     </ProjectReference>
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="Tests\Entitas.Serialization\describe_Entitas_Serialization.cs" />
+  </ItemGroup>
 </Project>
