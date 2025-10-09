@@ -167,7 +167,7 @@ sealed class EnemyAdapter : IEntitySerializationAdapter {
         // reflect others, except ViewPrefab
         JsonEntitySerializer.WriteComponentsReflective(e, sctx, writer, c => c.GetType() != typeof(ViewPrefabComponent));
         // custom ViewPrefab
-        var idx = Array.IndexOf(e.ContextInfo.componentTypes, typeof(ViewPrefabComponent));
+        var idx = Array.IndexOf(e.contextInfo.componentTypes, typeof(ViewPrefabComponent));
         if (idx >= 0 && e.HasComponent(idx)) {
             var vp = (ViewPrefabComponent)e.GetComponent(idx);
             writer.WriteStartObject();
@@ -189,7 +189,7 @@ sealed class EnemyAdapter : IEntitySerializationAdapter {
             if ((string)c["type"] == typeof(ViewPrefabComponent).FullName) {
                 var prefab = (string)c["data"]["prefab"];
                 if (!string.IsNullOrEmpty(prefab)) {
-                    var idx = Array.IndexOf(e.ContextInfo.componentTypes, typeof(ViewPrefabComponent));
+                    var idx = Array.IndexOf(e.contextInfo.componentTypes, typeof(ViewPrefabComponent));
                     if (idx >= 0) { var vp = (ViewPrefabComponent)e.CreateComponent(idx, typeof(ViewPrefabComponent)); vp.Id = prefab; e.AddComponent(idx, vp); }
                 }
             }
@@ -198,7 +198,7 @@ sealed class EnemyAdapter : IEntitySerializationAdapter {
     }
 
     public void AfterDeserialized(Entity e, DeserializationContext dctx) {
-        var idx = Array.IndexOf(e.ContextInfo.componentTypes, typeof(LinkedTagComponent));
+        var idx = Array.IndexOf(e.contextInfo.componentTypes, typeof(LinkedTagComponent));
         if (idx >= 0 && !e.HasComponent(idx)) e.AddComponent(idx, new LinkedTagComponent());
     }
 }
@@ -207,7 +207,7 @@ sealed class NpcAdapter : IEntitySerializationAdapter {
     public bool TrySerialize(Entity e, SerializationContext sctx, JsonWriter writer) { return false; }
     public bool TryDeserialize(Entity e, DeserializationContext dctx, JToken entityJson) { return false; }
     public void AfterDeserialized(Entity e, DeserializationContext dctx) {
-        var idx = Array.IndexOf(e.ContextInfo.componentTypes, typeof(LinkedTagComponent));
+        var idx = Array.IndexOf(e.contextInfo.componentTypes, typeof(LinkedTagComponent));
         if (idx >= 0 && !e.HasComponent(idx)) e.AddComponent(idx, new LinkedTagComponent());
     }
 }

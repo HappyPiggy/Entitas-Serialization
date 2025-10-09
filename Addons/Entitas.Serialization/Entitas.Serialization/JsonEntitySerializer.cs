@@ -289,7 +289,7 @@ namespace Entitas.Serialization {
 
         static Dictionary<Type, int> BuildTypeIndexMapFromEntity(Entity entity) {
             var map = new Dictionary<Type, int>();
-            var types = entity.ContextInfo.componentTypes; if (types == null) return map;
+            var types = entity.contextInfo.componentTypes; if (types == null) return map;
             for (int i = 0; i < types.Length; i++) { var t = types[i]; if (t != null && !map.ContainsKey(t)) map.Add(t, i); }
             return map;
         }
