@@ -139,7 +139,8 @@ namespace Entitas.Serialization {
                 for (int ci = 0; ci < ctxCount; ci++) {
                     var ctxName = br.ReadString();
                     var creationIndex = br.ReadInt32();
-                    desiredCreationIndex[ctxName] = creationIndex;
+                    // 仅在运行时存在该 Context 时记录其 creationIndex，避免末尾应用时 KeyNotFoundException
+                    if (byName.ContainsKey(ctxName)) desiredCreationIndex[ctxName] = creationIndex;
 
                     // 读 vars 数量
                     int varCount = br.ReadInt32();
@@ -153,7 +154,10 @@ namespace Entitas.Serialization {
                         // 跳过组件块
                         for (int i = 0; i < skipEntities; i++) {
                             int cc = br.ReadInt32();
-                            for (int j = 0; j < cc; j++) { br.ReadString(); SkipComponentData(br); }
+                            for (int j = 0; j < cc; j++) { 
+                                br.ReadString(); // type full name
+                                SkipComponentData(br); // 消耗 (byte kind, int length, <length bytes>)
+                            }
                         }
                         continue;
                     }
@@ -347,8 +351,11 @@ namespace Entitas.Serialization {
         }
 
         static void SkipComponentData(BinaryReader br) {
-            int count = br.ReadInt32();
-            for (int i = 0; i < count; i++) { br.ReadString(); SkipValue(br); }
+            // 新二进制格式：每个组件以 (byte kind, int length, <length bytes>) 形式包裹
+            // 这里不解析内部结构，仅跳过 payload，确保流位置保持同步
+            var kind = br.ReadByte();
+            var length = br.ReadInt32();
+            if (length > 0) br.ReadBytes(length);
         }
 
         static void SkipValue(BinaryReader br) {

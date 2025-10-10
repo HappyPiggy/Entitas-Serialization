@@ -509,6 +509,41 @@ class describe_Entitas_Serialization : nspec {
             dst.Magic.should_be(42); dst.Title.should_be("Hello"); dst.Temp.should_be(0);
         };
 
+        it["skips unknown contexts and keeps stream aligned (binary)"] = () => {
+            // 构造三个上下文：K1、MissingCtx（加载时缺失）、K2；确保缺失上下文在中间以验证跳过逻辑
+            int p1, n1, r1; var k1 = Ctx("K1", out p1, out n1, out r1);
+            int p2, n2, r2; var missing = Ctx("MissingCtx", out p2, out n2, out r2);
+            int p3, n3, r3; var k2 = Ctx("K2", out p3, out n3, out r3);
+
+            k1.CreateEntity().AddComponent(n1, new NameComponent { Name = "A" });
+            missing.CreateEntity().AddComponent(n2, new NameComponent { Name = "B" });
+            k2.CreateEntity().AddComponent(n3, new NameComponent { Name = "C" });
+
+            // 注册 NameComponent 的二进制写入/读取，使组件走 kind=1 的快速路径，便于覆盖 skip 跳过 payload 的场景
+            GeneratedBinarySerializationRegistry.Register(
+                typeof(NameComponent),
+                (comp, sctx, bw) => { var nc = (NameComponent)comp; bw.Write(1); bw.Write("n"); bw.Write((byte)1); bw.Write(nc.Name); },
+                (ent, index, br, dctx) => { int cnt = br.ReadInt32(); for (int i = 0; i < cnt; i++) { var nm = br.ReadString(); var tag = br.ReadByte(); if (nm == "n" && tag == 1) { var val = br.ReadString(); var c = (NameComponent)ent.CreateComponent(index, typeof(NameComponent)); c.Name = val; ent.AddComponent(index, c); } else { if (tag == 1) br.ReadString(); } } }
+            );
+
+            var s = new BinaryEntitySerializer(); var ms = new MemoryStream();
+            SerializationRunner.SaveWithSystems(s, new IContext[] { k1, missing, k2 }, null, ms, dumpJson: false, dumpTo: null);
+
+            // 加载端仅提供 K1 与 K2，跳过 MissingCtx；应不抛异常，且 K1/K2 的实体成功恢复
+            int q1, w1, e1; var dst1 = Ctx("K1", out q1, out w1, out e1);
+            int q2, w2, e2; var dst2 = Ctx("K2", out q2, out w2, out e2);
+            ms.Position = 0; SerializationRunner.LoadWithSystems(s, new IContext[] { dst1, dst2 }, null, ms);
+
+            var loaded1 = dst1.GetEntities(); loaded1.Length.should_be(1); ((NameComponent)loaded1[0].GetComponent(w1)).Name.should_be("A");
+            var loaded2 = dst2.GetEntities(); loaded2.Length.should_be(1); ((NameComponent)loaded2[0].GetComponent(w2)).Name.should_be("C");
+
+            // creationIndex 只对存在的上下文生效；创建新实体应延续序号
+            dst1.CreateEntity().creationIndex.should_be_greater_than(0);
+            dst2.CreateEntity().creationIndex.should_be_greater_than(0);
+
+            GeneratedBinarySerializationRegistry.Clear();
+        };
+
         it["roundtrips component with nested complex value recursively (binary)"] = () => {
             int pidIdx, nameIdx, complexIdx;
             var types = new[] { typeof(PersistentIdComponent), typeof(NameComponent), typeof(ComplexComponent) };
