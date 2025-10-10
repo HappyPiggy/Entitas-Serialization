@@ -22,7 +22,7 @@ namespace Entitas.Serialization {
     }
 
     /// JSON.NET based serializer for Entitas 1.13.0 backport.
-    public sealed class JsonEntitySerializer {
+    public sealed class JsonEntitySerializer : IEntitySerializer {
         public const int SchemaVersion = 2;
 
         public bool WriteBackPersistentIdOnSave { get; set; }
@@ -411,6 +411,9 @@ namespace Entitas.Serialization {
 
             if (t.IsEnum) { writer.WriteValue(value.ToString()); return; }
 
+            // value-registry hook: allow custom writers for specific value types
+            if (ValueSerializationRegistry.TryWrite(value, sctx, writer)) return;
+
             // fallback: recursively write public instance fields/properties of the object
             writer.WriteStartObject();
             foreach (var m in GetSerializableMembers(t)) {
@@ -458,6 +461,10 @@ namespace Entitas.Serialization {
             }
 
             if (targetType.IsEnum) { return Enum.Parse(targetType, (string)token); }
+
+            // value-registry hook: allow custom readers for specific value types
+            object custom;
+            if (ValueSerializationRegistry.TryRead(targetType, token, dctx, out custom)) return custom;
 
             // general object: try to construct and populate by matching public members
             if (token is JObject) {

@@ -45,10 +45,17 @@
     <Compile Include="Entitas.Serialization\DeserializationContext.cs" />
     <Compile Include="Entitas.Serialization\SerializationRunner.cs" />
     <Compile Include="Entitas.Serialization\GeneratedSerializationRegistry.cs" />
+    <Compile Include="Entitas.Serialization\IEntitySerializer.cs" />
+    <Compile Include="Entitas.Serialization\GeneratedBinarySerializationRegistry.cs" />
+    <Compile Include="Entitas.Serialization\BinaryValueSerializationRegistry.cs" />
+    <Compile Include="Entitas.Serialization\IBinaryEntitySerializationAdapter.cs" />
+    <Compile Include="Entitas.Serialization\IBinaryEntitySerializationAdapterProvider.cs" />
+    <Compile Include="Entitas.Serialization\ValueSerializationRegistry.cs" />
     <Compile Include="Entitas.Serialization\IEntitySerializationAdapter.cs" />
     <Compile Include="Entitas.Serialization\IEntitySerializationAdapterProvider.cs" />
     <Compile Include="Entitas.Serialization\IPersistentIdComponent.cs" />
     <Compile Include="Entitas.Serialization\JsonEntitySerializer.cs" />
+    <Compile Include="Entitas.Serialization\BinaryEntitySerializer.cs" />
     <Compile Include="Entitas.Serialization\SerializationContext.cs" />
     <Compile Include="Entitas.Serialization\SystemsPause.cs" />
   </ItemGroup>

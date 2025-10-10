@@ -35,6 +35,10 @@ public sealed class SubValue {
     public SubValue() { }
 }
 
+// External-like types for value registry tests (simulate third-party types)
+public sealed class ExternalVec2 { public float X; public float Y; public ExternalVec2() { } }
+public sealed class ExtComponent : IComponent { public ExternalVec2 Pos; }
+
 [Tag("serialization")]
 class describe_Entitas_Serialization : nspec {
 
@@ -232,7 +236,7 @@ class describe_Entitas_Serialization : nspec {
             var e = ctx.CreateEntity();
             e.AddComponent(nameIdx, new NameComponent { Name = "Hello" });
 
-            // register fast writer/reader for NameComponent -> data: { n: "..." }
+            // 注册 JSON 快速路径（旧 API）：NameComponent -> data: { n: "..." }
             GeneratedSerializationRegistry.Register(
                 typeof(NameComponent),
                 (comp, sctx, writer) => {
@@ -296,7 +300,7 @@ class describe_Entitas_Serialization : nspec {
             var types = new[] { typeof(PersistentIdComponent), typeof(NameComponent), typeof(ComplexComponent) };
             var names = new[] { "PersistentId", "Name", "Complex" };
             var info = new ContextInfo("Complex", names, types);
-            var ctx = new Context<Entity>(types.Length, 0, info, e => new SafeAERC(e), () => new Entity());
+            var ctx = new Context<Entity>(types.Length, 0, info, x => new SafeAERC(x), () => new Entity());
             pidIdx = 0; nameIdx = 1; complexIdx = 2;
 
             var ent = ctx.CreateEntity();
@@ -309,11 +313,11 @@ class describe_Entitas_Serialization : nspec {
             };
             ent.AddComponent(complexIdx, new ComplexComponent { Data = cv });
 
-            var s = new JsonEntitySerializer();
+            IEntitySerializer s = new JsonEntitySerializer();
             var ms = new MemoryStream();
             SerializationRunner.SaveWithSystems(s, new[] { (IContext)ctx }, null, ms, dumpJson: true, dumpTo: null);
 
-            int _a,_b,_c; var dst = new Context<Entity>(types.Length, 0, info, e => new SafeAERC(e), () => new Entity());
+            int _a,_b,_c; var dst = new Context<Entity>(types.Length, 0, info, x => new SafeAERC(x), () => new Entity());
             ms.Position = 0;
             SerializationRunner.LoadWithSystems(s, new[] { (IContext)dst }, null, ms);
 
@@ -329,6 +333,246 @@ class describe_Entitas_Serialization : nspec {
             cc.Data.Sub.Numbers.Length.should_be(3);
             cc.Data.Map.ContainsKey("p").should_be_true();
             ((double)cc.Data.Map["p"]).should_be_close_to(3.14, 0.0001);
+        };
+    }
+
+    void when_using_value_registry() {
+        it["serializes external value type via registry and roundtrips"] = () => {
+            // Context with ExtComponent
+            var names = new[] { "PersistentId", "Ext" };
+            var types = new[] { typeof(PersistentIdComponent), typeof(ExtComponent) };
+            var info = new ContextInfo("Reg", names, types);
+            var ctx = new Context<Entity>(types.Length, 0, info, x => new SafeAERC(x), () => new Entity());
+
+            // Ensure clean registry and register handlers for ExternalVec2
+            ValueSerializationRegistry.Clear();
+            ValueSerializationRegistry.Register(
+                typeof(ExternalVec2),
+                (obj, sctx, w) => {
+                    var v = (ExternalVec2)obj;
+                    w.WriteStartObject();
+                    w.WritePropertyName("x"); w.WriteValue(v.X);
+                    w.WritePropertyName("y"); w.WriteValue(v.Y);
+                    w.WriteEndObject();
+                },
+                (tok, t, dctx) => {
+                    var jo = tok as Newtonsoft.Json.Linq.JObject;
+                    var v = new ExternalVec2();
+                    if (jo != null) {
+                        var xTok = jo["x"]; var yTok = jo["y"]; 
+                        if (xTok != null) v.X = (float)xTok; 
+                        if (yTok != null) v.Y = (float)yTok;
+                    }
+                    return v;
+                }
+            );
+
+            // Create entity and assign position
+            var ent = ctx.CreateEntity();
+            var ext = new ExtComponent { Pos = new ExternalVec2 { X = 1.25f, Y = -3.0f } };
+            ent.AddComponent(1, ext);
+
+            var s = new JsonEntitySerializer();
+            var ms = new MemoryStream();
+            SerializationRunner.SaveWithSystems(s, new[] { (IContext)ctx }, null, ms, dumpJson: false, dumpTo: null);
+
+            // Inspect json shape: expect Pos written via registry with x/y
+            ms.Position = 0;
+            var root = JObject.Load(new JsonTextReader(new StreamReader(ms)));
+            bool ok = false;
+            foreach (var c in root["contexts"][0]["entities"][0]["components"]) {
+                if ((string)c["type"] == typeof(ExtComponent).FullName) {
+                    var d = c["data"]["Pos"] as JObject;
+                    if (d != null && d["x"] != null && d["y"] != null) { ok = true; break; }
+                }
+            }
+            ok.should_be_true();
+
+            // Load into a fresh context and verify values roundtrip
+            var dst = new Context<Entity>(types.Length, 0, info, e2 => new SafeAERC(e2), () => new Entity());
+            ms.Position = 0;
+            SerializationRunner.LoadWithSystems(s, new[] { (IContext)dst }, null, ms);
+            var loaded = dst.GetEntities();
+            loaded.Length.should_be(1);
+            var loadedComp = (ExtComponent)loaded[0].GetComponent(1);
+            loadedComp.should_not_be_null();
+            loadedComp.Pos.should_not_be_null();
+            ((double)loadedComp.Pos.X).should_be_close_to(1.25, 0.0001);
+            ((double)loadedComp.Pos.Y).should_be_close_to(-3.0, 0.0001);
+
+            ValueSerializationRegistry.Clear();
+        };
+    }
+
+    void when_using_binary_serializer() {
+        it["roundtrips basic graph with refs using BinaryEntitySerializer"] = () => {
+            int pidIdx, nameIdx, refIdx;
+            var src = Ctx("Bin", out pidIdx, out nameIdx, out refIdx);
+
+            var a = src.CreateEntity();
+            a.AddComponent(nameIdx, new NameComponent { Name = "A" });
+            var b = src.CreateEntity();
+            b.AddComponent(nameIdx, new NameComponent { Name = "B" });
+            var r = src.CreateEntity();
+            r.AddComponent(refIdx, new RefComponent {
+                Target = a,
+                Enemies = new List<Entity> { a, b },
+                Stats = new Dictionary<string, int> { {"hp", 100}, {"mp", 50} }
+            });
+
+            var s = new BinaryEntitySerializer { WriteBackPersistentIdOnSave = true };
+            var ms = new MemoryStream();
+            SerializationRunner.SaveWithSystems(s, new[] { (IContext)src }, null, ms, dumpJson: false, dumpTo: null);
+
+            // Load into new context
+            int _pid,_name,_ref;
+            var dst = Ctx("Bin", out _pid, out _name, out _ref);
+            ms.Position = 0;
+            SerializationRunner.LoadWithSystems(s, new[] { (IContext)dst }, null, ms);
+
+            var loaded = dst.GetEntities();
+            loaded.Length.should_be(3);
+            Entity withRef = null; foreach (var e in loaded) if (e.HasComponent(refIdx)) { withRef = e; break; }
+            withRef.should_not_be_null();
+            var rc = (RefComponent)withRef.GetComponent(refIdx);
+            ((NameComponent)rc.Target.GetComponent(nameIdx)).Name.should_be("A");
+            rc.Enemies.Count.should_be(2);
+            ((NameComponent)rc.Enemies[0].GetComponent(nameIdx)).Name.should_not_be_null();
+            rc.Stats["hp"].should_be(100);
+            rc.Stats["mp"].should_be(50);
+
+            // PID written back
+            foreach (var e in src.GetEntities()) e.HasComponent(pidIdx).should_be_true();
+        };
+
+        it["applies ClassKey blacklist on save (binary)"] = () => {
+            int pidIdx, nameIdx, refIdx;
+            var ctx = Ctx("BlackBin", out pidIdx, out nameIdx, out refIdx);
+            var a = ctx.CreateEntity("Enemy"); a.AddComponent(nameIdx, new NameComponent { Name = "A" });
+            var b = ctx.CreateEntity("NPC"); b.AddComponent(nameIdx, new NameComponent { Name = "B" });
+
+            var s = new BinaryEntitySerializer { ClassKeyBlacklist = new HashSet<string> { "Enemy" } };
+            var ms = new MemoryStream();
+            SerializationRunner.SaveWithSystems(s, new[] { (IContext)ctx }, null, ms, dumpJson: false, dumpTo: null);
+
+            int _x,_y,_z; var dst = Ctx("BlackBin", out _x, out _y, out _z);
+            ms.Position = 0; SerializationRunner.LoadWithSystems(s, new[] { (IContext)dst }, null, ms);
+            var loaded = dst.GetEntities();
+            loaded.Length.should_be(1);
+        };
+
+        it["preserves creationIndex via state block (binary)"] = () => {
+            int pidIdx, nameIdx, refIdx; var ctx = Ctx("StateBin", out pidIdx, out nameIdx, out refIdx);
+            for (int i = 0; i < 3; i++) ctx.CreateEntity();
+            var s = new BinaryEntitySerializer(); var ms = new MemoryStream();
+            SerializationRunner.SaveWithSystems(s, new[] { (IContext)ctx }, null, ms, dumpJson: false, dumpTo: null);
+            int _a,_b,_c; var dst = Ctx("StateBin", out _a, out _b, out _c);
+            ms.Position = 0; SerializationRunner.LoadWithSystems(s, new[] { (IContext)dst }, null, ms);
+            var next = dst.CreateEntity(); next.creationIndex.should_be_greater_than(2);
+        };
+
+        it["writes/reads component via binary registry"] = () => {
+            int pidIdx, nameIdx, refIdx; var ctx = Ctx("FastBin", out pidIdx, out nameIdx, out refIdx);
+            var e = ctx.CreateEntity(); e.AddComponent(nameIdx, new NameComponent { Name = "Hello" });
+
+            // 使用二进制快速路径注册表（保留旧 API，桥接层同样支持，但此处用旧 API 验证兼容）
+            GeneratedBinarySerializationRegistry.Register(
+                typeof(NameComponent),
+                (comp, sctx, bw) => { var nc = (NameComponent)comp; bw.Write(1); bw.Write("n"); bw.Write((byte)1); // tag TString
+                    bw.Write(nc.Name); },
+                (ent, index, br, dctx) => { int cnt = br.ReadInt32(); for (int i=0;i<cnt;i++){ var nm = br.ReadString(); var tag = br.ReadByte(); if (nm=="n") { var val = br.ReadString(); var comp2 = (NameComponent)ent.CreateComponent(index, typeof(NameComponent)); comp2.Name = val; ent.AddComponent(index, comp2);} else { if(tag==1) br.ReadString(); }} }
+            );
+            // sanity: writer registered（旧 API）
+            GeneratedBinarySerializationRegistry.ComponentWriter _tmpw; GeneratedBinarySerializationRegistry.ComponentReader _tmpr;
+            var _hasOld = GeneratedBinarySerializationRegistry.TryGetWriter(typeof(NameComponent), out _tmpw) && GeneratedBinarySerializationRegistry.TryGetReader(typeof(NameComponent), out _tmpr);
+            _hasOld.should_be_true();
+
+            var s = new BinaryEntitySerializer(); var ms = new MemoryStream();
+            SerializationRunner.SaveWithSystems(s, new[] { (IContext)ctx }, null, ms, dumpJson: false, dumpTo: null);
+            int _x,_y,_z; var dst = Ctx("FastBin", out _x, out _y, out _z);
+            ms.Position = 0; SerializationRunner.LoadWithSystems(s, new[] { (IContext)dst }, null, ms);
+            var loaded = dst.GetEntities(); loaded.Length.should_be(1);
+            ((NameComponent)loaded[0].GetComponent(nameIdx)).Name.should_be("Hello");
+            GeneratedBinarySerializationRegistry.Clear();
+        };
+
+        it["serializes and restores context vars declared on concrete context (binary)"] = () => {
+            var names = new[] { "PersistentId", "Name" };
+            var types = new[] { typeof(PersistentIdComponent), typeof(NameComponent) };
+            var info = new ContextInfo("VarsBin", names, types);
+            var src = new VarsContext(types.Length, 0, info); src.Magic = 42; src.Title = "Hello"; src.Temp = 7;
+            var e = src.CreateEntity(); e.AddComponent(1, new NameComponent { Name = "X" });
+            var s = new BinaryEntitySerializer(); var ms = new MemoryStream();
+            SerializationRunner.SaveWithSystems(s, new[] { (IContext)src }, null, ms, dumpJson: false, dumpTo: null);
+            var dst = new VarsContext(types.Length, 0, info);
+            ms.Position = 0; SerializationRunner.LoadWithSystems(s, new[] { (IContext)dst }, null, ms);
+            dst.Magic.should_be(42); dst.Title.should_be("Hello"); dst.Temp.should_be(0);
+        };
+
+        it["roundtrips component with nested complex value recursively (binary)"] = () => {
+            int pidIdx, nameIdx, complexIdx;
+            var types = new[] { typeof(PersistentIdComponent), typeof(NameComponent), typeof(ComplexComponent) };
+            var names = new[] { "PersistentId", "Name", "Complex" };
+            var info = new ContextInfo("ComplexBin", names, types);
+            var ctx = new Context<Entity>(types.Length, 0, info, x => new SafeAERC(x), () => new Entity());
+            pidIdx = 0; nameIdx = 1; complexIdx = 2;
+            var ent = ctx.CreateEntity();
+            var cv = new ComplexValue { A = 1, B = "bb", Tags = new List<string>{"t1","t2"}, Sub = new SubValue { Name = "sub", Numbers = new[]{7,8,9} }, Map = new Dictionary<string,float>{{"p",3.14f},{"n", float.NegativeInfinity}} };
+            ent.AddComponent(complexIdx, new ComplexComponent { Data = cv });
+            var s = new BinaryEntitySerializer(); var ms = new MemoryStream();
+            SerializationRunner.SaveWithSystems(s, new[] { (IContext)ctx }, null, ms, dumpJson:false, dumpTo:null);
+            int _a,_b,_c; var dst = new Context<Entity>(types.Length, 0, info, x => new SafeAERC(x), () => new Entity());
+            ms.Position = 0; SerializationRunner.LoadWithSystems(s, new[] { (IContext)dst }, null, ms);
+            var loaded = dst.GetEntities(); loaded.Length.should_be(1);
+            var cc = (ComplexComponent)loaded[0].GetComponent(complexIdx);
+            cc.Data.should_not_be_null(); cc.Data.A.should_be(1); cc.Data.B.should_be("bb"); cc.Data.Tags.Count.should_be(2); cc.Data.Sub.Name.should_be("sub"); cc.Data.Sub.Numbers.Length.should_be(3);
+        };
+
+        it["serializes external value type via binary value registry and roundtrips"] = () => {
+            BinaryValueSerializationRegistry.Clear();
+            BinaryValueSerializationRegistry.Register(
+                typeof(ExternalVec2),
+                (obj, sctx, bw) => { var v=(ExternalVec2)obj; bw.Write(v.X); bw.Write(v.Y); },
+                (br, t, dctx) => { var v=new ExternalVec2(); v.X = br.ReadSingle(); v.Y = br.ReadSingle(); return v; }
+            );
+
+            int pidIdx, nameIdx, extIdx;
+            var types = new[] { typeof(PersistentIdComponent), typeof(ExtComponent) };
+            var names = new[] { "PersistentId", "Ext" };
+            var info = new ContextInfo("RegBin", names, types);
+            var ctx = new Context<Entity>(types.Length, 0, info, x => new SafeAERC(x), () => new Entity());
+            var e = ctx.CreateEntity(); e.AddComponent(1, new ExtComponent { Pos = new ExternalVec2 { X = 1.25f, Y = -3.0f } });
+            var s = new BinaryEntitySerializer(); var ms = new MemoryStream();
+            SerializationRunner.SaveWithSystems(s, new[] { (IContext)ctx }, null, ms, dumpJson:false, dumpTo:null);
+            int _x,_y,_z; var dst = new Context<Entity>(types.Length,0,info, x=>new SafeAERC(x), ()=>new Entity());
+            ms.Position = 0; SerializationRunner.LoadWithSystems(s, new[] { (IContext)dst }, null, ms);
+            var loaded = dst.GetEntities(); loaded.Length.should_be(1);
+            var comp = (ExtComponent)loaded[0].GetComponent(1); ((double)comp.Pos.X).should_be_close_to(1.25, 0.0001); ((double)comp.Pos.Y).should_be_close_to(-3.0, 0.0001);
+            BinaryValueSerializationRegistry.Clear();
+        };
+
+        it["routes by classKey and After hook adds tag (binary)"] = () => {
+            int pidIdx, nameIdx, refIdx, viewIdx, linkedIdx;
+            var ctx = CtxDemo("DemoBin", out pidIdx, out nameIdx, out refIdx, out viewIdx, out linkedIdx);
+            var a = ctx.CreateEntity(); a.AddComponent(nameIdx, new NameComponent { Name = "A" });
+            var b = ctx.CreateEntity(); b.AddComponent(nameIdx, new NameComponent { Name = "B" });
+            var r = ctx.CreateEntity("Enemy");
+            r.AddComponent(refIdx, new RefComponent { Target = a, Enemies = new List<Entity> { a, b }, Stats = new Dictionary<string, int> { {"hp", 10} } });
+            r.AddComponent(viewIdx, new ViewPrefabComponent { Id = "Prefab_X" });
+
+            var provider = new ClassKeyBinaryAdapterProvider().Register("Enemy", new BinEnemyAdapter());
+            var s = new BinaryEntitySerializer { AdapterProvider = provider };
+            var ms = new MemoryStream();
+            SerializationRunner.SaveWithSystems(s, new[] { (IContext)ctx }, null, ms, dumpJson:false, dumpTo:null);
+
+            int _p,_n,_r,_v,_l; var dst = CtxDemo("DemoBin", out _p, out _n, out _r, out _v, out _l);
+            ms.Position = 0; SerializationRunner.LoadWithSystems(s, new[] { (IContext)dst }, null, ms);
+            var loaded = dst.GetEntities();
+            Entity withRef = null; foreach (var e in loaded) if (e.HasComponent(refIdx)) { withRef = e; break; }
+            withRef.should_not_be_null();
+            withRef.HasComponent(viewIdx).should_be_true();
+            ((ViewPrefabComponent)withRef.GetComponent(viewIdx)).Id.should_be("Prefab_X");
+            withRef.HasComponent(linkedIdx).should_be_true();
         };
     }
 }
@@ -414,4 +658,28 @@ sealed class VarsContext : Context<Entity> {
     [DontSerialize] public int Temp; // should be ignored
     public VarsContext(int total, int start, ContextInfo info)
         : base(total, start, info, (entity) => new SafeAERC(entity), () => new Entity()) { }
+}
+
+// 二进制适配器实现与提供者 ----------------------------------------
+sealed class BinEnemyAdapter : IBinaryEntitySerializationAdapter {
+    public bool TrySerialize(Entity e, SerializationContext sctx, System.IO.BinaryWriter writer) {
+        if (e.ClassKey != "Enemy") return false;
+        BinaryEntitySerializer.WriteComponentsReflective(e, sctx, writer, c => true);
+        return true;
+    }
+    public bool TryDeserialize(Entity e, DeserializationContext dctx, System.IO.BinaryReader reader, IContext ctx) {
+        BinaryEntitySerializer.PopulateComponentsReflective(e, dctx, reader, ctx, typeFullName => true);
+        return true;
+    }
+    public void AfterDeserialized(Entity e, DeserializationContext dctx) {
+        var idx = Array.IndexOf(e.contextInfo.componentTypes, typeof(LinkedTagComponent));
+        if (idx >= 0 && !e.HasComponent(idx)) e.AddComponent(idx, new LinkedTagComponent());
+    }
+}
+
+sealed class ClassKeyBinaryAdapterProvider : IBinaryEntitySerializationAdapterProvider {
+    readonly System.Collections.Generic.Dictionary<string, IBinaryEntitySerializationAdapter> _map = new System.Collections.Generic.Dictionary<string, IBinaryEntitySerializationAdapter>();
+    public ClassKeyBinaryAdapterProvider Register(string classKey, IBinaryEntitySerializationAdapter adapter) { _map[classKey] = adapter; return this; }
+    public bool TryGetForEntity(Entity entity, SerializationContext sctx, out IBinaryEntitySerializationAdapter adapter) { adapter = null; var key = entity.ClassKey; if (string.IsNullOrEmpty(key)) return false; return _map.TryGetValue(key, out adapter); }
+    public bool TryGetForEntityHeader(IContext ctx, string classKey, out IBinaryEntitySerializationAdapter adapter) { adapter = null; if (string.IsNullOrEmpty(classKey)) return false; return _map.TryGetValue(classKey, out adapter); }
 }

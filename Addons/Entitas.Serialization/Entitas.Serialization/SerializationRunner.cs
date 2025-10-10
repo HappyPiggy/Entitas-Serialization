@@ -16,7 +16,7 @@ namespace Entitas.Serialization {
         public static string DefaultDumpDirectory = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "dist");
 
         public static void SaveWithSystems(
-            JsonEntitySerializer serializer,
+            IEntitySerializer serializer,
             IEnumerable<IContext> contexts,
             Systems systems,
             Stream output,
@@ -35,7 +35,7 @@ namespace Entitas.Serialization {
         }
 
         public static void LoadWithSystems(
-            JsonEntitySerializer serializer,
+            IEntitySerializer serializer,
             IEnumerable<IContext> contexts,
             Systems systems,
             Stream input
@@ -51,7 +51,7 @@ namespace Entitas.Serialization {
 
         // Overloads aligned with master: dump to a specified file with optional indentation.
         public static void SaveWithSystems(
-            JsonEntitySerializer serializer,
+            IEntitySerializer serializer,
             IEnumerable<IContext> contexts,
             Systems systems,
             Stream output,
@@ -80,16 +80,24 @@ namespace Entitas.Serialization {
                     if (!string.IsNullOrEmpty(dir)) System.IO.Directory.CreateDirectory(dir);
 
                     buffer.Position = 0;
-                    if (!dumpIndented) {
+                    // 若非 JSON 序列化器或不需要缩进，直接写出原始内容
+                    if (!dumpIndented || !(serializer is JsonEntitySerializer)) {
                         using (var fs = File.Create(dumpFilePath))
                             buffer.WriteTo(fs);
                     } else {
                         using (var sr = new NonClosingStreamReader(buffer, System.Text.Encoding.UTF8))
                         using (var jr = new JsonTextReader(sr)) {
-                            var token = JToken.Load(jr);
-                            var pretty = token.ToString(Formatting.Indented);
-                            using (var tw = new StreamWriter(dumpFilePath, false, System.Text.Encoding.UTF8))
-                                tw.Write(pretty);
+                            try {
+                                var token = JToken.Load(jr);
+                                var pretty = token.ToString(Formatting.Indented);
+                                using (var tw = new StreamWriter(dumpFilePath, false, System.Text.Encoding.UTF8))
+                                    tw.Write(pretty);
+                            } catch {
+                                // 非 JSON 或解析失败时，回退为原始内容
+                                buffer.Position = 0;
+                                using (var fs = File.Create(dumpFilePath))
+                                    buffer.WriteTo(fs);
+                            }
                         }
                     }
                 }
@@ -101,7 +109,7 @@ namespace Entitas.Serialization {
 
         // Convenience overload without systems parameter.
         public static void Save(
-            JsonEntitySerializer serializer,
+            IEntitySerializer serializer,
             IEnumerable<IContext> contexts,
             Stream output,
             bool dumpJson,
